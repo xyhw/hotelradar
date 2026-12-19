@@ -150,6 +150,12 @@ CREATE INDEX IF NOT EXISTS idx_record_user_hotel_date ON scrape_records (user_id
 CREATE INDEX IF NOT EXISTS idx_record_hotel_scraped ON scrape_records (hotel_id, scraped_at DESC);
 CREATE INDEX IF NOT EXISTS idx_record_provider ON scrape_records (provider_id);
 CREATE INDEX IF NOT EXISTS idx_record_local_key ON scrape_records ((local_client->>'idempotencyKey'));
+-- 与 Mongo 的 {userId, localClient.idempotencyKey} 唯一索引对齐：
+-- 桌面端重复上传必须被数据库层挡住（应用层查询之外的第二道保险）
+CREATE UNIQUE INDEX IF NOT EXISTS uq_record_user_idem
+  ON scrape_records (user_id, (local_client->>'idempotencyKey'))
+  WHERE local_client->>'idempotencyKey' IS NOT NULL
+    AND local_client->>'idempotencyKey' <> '';
 
 CREATE TABLE IF NOT EXISTS scrape_jobs (
   _id                   TEXT PRIMARY KEY,
@@ -192,6 +198,9 @@ CREATE TABLE IF NOT EXISTS scrape_jobs (
   updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_job_claim ON scrape_jobs (status, provider_id, created_at);
+-- 与 Mongo ScrapeJob 的 {parentJobId, jobType} 唯一索引对齐，防止重复派生 future7d 任务
+CREATE UNIQUE INDEX IF NOT EXISTS uq_job_parent_type
+  ON scrape_jobs (parent_job_id, job_type) WHERE parent_job_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_job_user ON scrape_jobs (user_id);
 
 -- ============================================================
@@ -392,6 +401,11 @@ CREATE TABLE IF NOT EXISTS aibot_identities (
   updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_identity_user ON aibot_identities (user_id, platform, status);
+-- 与 Mongo 的两个复合唯一索引对齐（企微身份 / 飞书身份）
+CREATE UNIQUE INDEX IF NOT EXISTS uq_identity_wecom
+  ON aibot_identities (bot_ref, wecom_userid) WHERE wecom_userid <> '';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_identity_feishu
+  ON aibot_identities (feishu_app_ref, feishu_open_id) WHERE feishu_open_id <> '';
 
 CREATE TABLE IF NOT EXISTS aibot_bindings (
   _id                    TEXT PRIMARY KEY,
@@ -508,6 +522,8 @@ CREATE TABLE IF NOT EXISTS ai_advice_feedbacks (
   updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_feedback_user ON ai_advice_feedbacks (user_id, created_at DESC);
+-- 与 Mongo aiAdviceFeedbackSchema.index({userId,hotelId,scope},{unique:true}) 对齐
+CREATE UNIQUE INDEX IF NOT EXISTS uq_feedback_user_hotel_scope ON ai_advice_feedbacks (user_id, hotel_id, scope);
 
 CREATE TABLE IF NOT EXISTS range_advice_caches (
   _id            TEXT PRIMARY KEY,

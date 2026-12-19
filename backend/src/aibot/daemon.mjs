@@ -43,7 +43,10 @@ export const BOT_SYNC_INTERVAL_MS = 15 * 1000;
 //   competitorMoves 同名对手:本条 nearby vs 昨日末采 nearby 的金额差
 // 查询量:最多 5 次 findOne,对单店查询量级可忽略。
 async function buildAdviceInsights(userId, hotelId, todayRec) {
-  const ScrapeRecordModel = mongoose.models.ScrapeRecord || (await import('../models/ScrapeRecord.mjs')).default;
+  // 必须走模型文件的默认导出：它会按 DB_DRIVER 切换 Mongo/Postgres。
+  // 原写法 `mongoose.models.X || ...` 在 Mongoose 已注册时短路，
+  // 导致 PG 模式仍连回 MongoDB。
+  const ScrapeRecordModel = (await import('../models/ScrapeRecord.mjs')).default;
   const out = {};
 
   // 上海时区日界(与播报/日报口径一致)
@@ -110,14 +113,15 @@ async function buildAdviceInsights(userId, hotelId, todayRec) {
 // 数据库依赖实现(注入 commandRouter 的 deps 契约)。
 // 动态 import 惰性解析:daemon 可独立于 backend 主进程启动(单独进程注册模型)。
 async function loadModels() {
-  const Alert = mongoose.models.Alert || (await import('../models/Alert.mjs')).default;
-  const ScrapeRecord = mongoose.models.ScrapeRecord || (await import('../models/ScrapeRecord.mjs')).default;
-  const MonitorList = mongoose.models.MonitorList || (await import('../models/MonitorList.mjs')).default;
-  const AibotBot = mongoose.models.AibotBot || (await import('../models/AibotBot.mjs')).default;
-  const AibotBinding = mongoose.models.AibotBinding || (await import('../models/AibotBinding.mjs')).default;
-  const AibotIdentity = mongoose.models.AibotIdentity || (await import('../models/AibotIdentity.mjs')).default;
-  const User = mongoose.models.User || (await import('../models/User.mjs')).default;
-  const OperationLog = mongoose.models.OperationLog || (await import('../models/OperationLog.mjs')).default;
+  // 同 buildAdviceInsights：不能用 mongoose.models.X 短路，否则绕过驱动切换
+  const Alert = (await import('../models/Alert.mjs')).default;
+  const ScrapeRecord = (await import('../models/ScrapeRecord.mjs')).default;
+  const MonitorList = (await import('../models/MonitorList.mjs')).default;
+  const AibotBot = (await import('../models/AibotBot.mjs')).default;
+  const AibotBinding = (await import('../models/AibotBinding.mjs')).default;
+  const AibotIdentity = (await import('../models/AibotIdentity.mjs')).default;
+  const User = (await import('../models/User.mjs')).default;
+  const OperationLog = (await import('../models/OperationLog.mjs')).default;
   return { Alert, ScrapeRecord, MonitorList, AibotBot, AibotBinding, AibotIdentity, User, OperationLog };
 }
 

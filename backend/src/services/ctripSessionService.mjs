@@ -168,7 +168,11 @@ export function acquireCtripLoginLock({ userId = '', kind = 'login' } = {}) {
 export async function resolveCtripProfileDirForUser(userId, deps = {}) {
   const sessionModel = deps.sessionModel || CtripSession;
   const systemConfigModel = deps.systemConfigModel || SystemConfig;
-  const dbReady = deps.dbReady || (() => mongoose.connection?.readyState === 1);
+  // PG 模式下 mongoose.connection 恒为 0，需按驱动判断可用性
+  const dbReady = deps.dbReady || (() => {
+    const usePg = String(process.env.DB_DRIVER || 'mongo').toLowerCase() === 'postgres' && !!process.env.PG_URL;
+    return usePg ? true : mongoose.connection?.readyState === 1;
+  });
   const profileExists = deps.profileExists || systemProfileDirHasContent;
 
   const uid = String(userId ?? '').trim();

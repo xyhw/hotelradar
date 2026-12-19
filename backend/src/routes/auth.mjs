@@ -723,8 +723,9 @@ router.post('/feishu-login-test/exchange', async (req, res) => {
   const code = String(req.body?.code || '');
   const out = { ok: false };
   try {
-    const { default: mongoose } = await import('mongoose');
-    const app = await mongoose.connection.db.collection('feishuapps').findOne({ appId: 'cli_aa5af0cc89f81ccf' });
+    // 走模型层以支持双驱动（原写法直连 mongoose.connection.db，PG 模式下会崩）
+    const FeishuAppModel = (await import('../models/FeishuApp.mjs')).default;
+    const app = await FeishuAppModel.findOne({ appId: 'cli_aa5af0cc89f81ccf' }).select('+appSecret').lean();
     if (!app?.appSecret) { out.error = 'no_app_secret'; return res.json(out); }
     const REDIRECT_URI = 'https://hotelclaw.zhuojing.cc/api/auth/feishu-login-test';
     let uat = null;

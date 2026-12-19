@@ -20,14 +20,17 @@ export async function isWecomAibotPaused() {
   if (now - memo.at < GATE_MEMO_MS) return memo.paused;
   // 未连库（如桥的单元测试/DB 瞬断）直接放行：findOne 会被 mongoose 缓冲挂起 10s，
   // 既拖死出站也会让桥超时——闸故障宁可放行，不扩大成全通道失联。
-  if (mongoose.connection.readyState !== 1) {
+  // 连接可用性判断需按驱动区分：PG 模式下 mongoose.connection 永远是 0，
+  // 若沿用原判断会直接跳过闸门检查。
+  const usePg = String(process.env.DB_DRIVER || 'mongo').toLowerCase() === 'postgres' && !!process.env.PG_URL;
+  if (!usePg && mongoose.connection.readyState !== 1) {
     memo = { at: now, paused: false };
     return false;
   }
   let paused = false;
   try {
-    const SystemConfig = mongoose.models.SystemConfig
-      || (await import('../models/SystemConfig.mjs')).default;
+    // 不能用 mongoose.models.X 短路：会绕过 DB_DRIVER 切换
+    const SystemConfig = (await import('../models/SystemConfig.mjs')).default;
     const row = await SystemConfig.findOne({ key: 'admin.channels' }).lean();
     paused = row?.value?.wecom_aibot?.enabled === false;
   } catch {

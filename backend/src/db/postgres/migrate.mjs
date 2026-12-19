@@ -71,3 +71,28 @@ export async function migrateAddColumns() {
   }
   console.log(`✓ 列迁移完成（${applied} 条 ALTER 幂等执行）`);
 }
+
+// 唯一索引：CREATE TABLE IF NOT EXISTS 对已存在的表不会补索引，
+// 这里用 CREATE UNIQUE INDEX IF NOT EXISTS 保证去重约束在任何库上都成立。
+const UNIQUE_INDEXES = [
+  ['uq_feedback_user_hotel_scope', 'ai_advice_feedbacks', '(user_id, hotel_id, scope)'],
+  ['uq_identity_wecom', 'aibot_identities', '(bot_ref, wecom_userid) WHERE wecom_userid <> \'\''],
+  ['uq_identity_feishu', 'aibot_identities', '(feishu_app_ref, feishu_open_id) WHERE feishu_open_id <> \'\''],
+  ['uq_job_parent_type', 'scrape_jobs', '(parent_job_id, job_type) WHERE parent_job_id IS NOT NULL'],
+  ['uq_record_user_idem', 'scrape_records',
+    '(user_id, (local_client->>\'idempotencyKey\')) WHERE local_client->>\'idempotencyKey\' IS NOT NULL AND local_client->>\'idempotencyKey\' <> \'\''],
+];
+
+export async function migrateAddIndexes() {
+  let applied = 0;
+  for (const [name, table, cols] of UNIQUE_INDEXES) {
+    try {
+      await query(`CREATE UNIQUE INDEX IF NOT EXISTS "${name}" ON "${table}" ${cols}`);
+      applied += 1;
+    } catch (e) {
+      // 表不存在 / 已存在重复数据时跳过并告警，不阻断启动
+      console.warn(`[migrate] 唯一索引 ${name} 未创建: ${e.message}`);
+    }
+  }
+  console.log(`✓ 唯一索引迁移完成（${applied}/${UNIQUE_INDEXES.length}）`);
+}

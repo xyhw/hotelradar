@@ -199,4 +199,39 @@ describe('postgres adapter', { skip: skip ? '未配置 PG_URL' : false }, () => 
     assert.equal(s1Like.count, 1);
     assert.equal(s1Dislike.count, 1);
   });
+
+  it('实例方法 save()：变更写回（业务大量使用）', async () => {
+    const PgMonitorList = (await import('../src/db/postgres/models.mjs')).PgMonitorList;
+    await PgMonitorList.create({ userId: 'u1', hotelId: 'save1', providerId: 'ctrip', name: 'X', isActive: true });
+    const row = await PgMonitorList.findOne({ hotelId: 'save1' });
+    assert.equal(typeof row.save, 'function');
+    row.scrapeConsecutiveFailures = 3;
+    row.competitorHotels = [{ hotelId: 'c1', name: '竞对' }];
+    await row.save();
+    const back = await PgMonitorList.findOne({ hotelId: 'save1' }).lean();
+    assert.equal(Number(back.scrapeConsecutiveFailures), 3);
+    assert.equal(back.competitorHotels[0].name, '竞对');
+  });
+
+  it('toObject / toJSON（Mongoose 文档方法）', async () => {
+    const PgUser = (await import('../src/db/postgres/models.mjs')).PgUser;
+    const u = await PgUser.findOne({ username: 't1' });
+    assert.equal(typeof u.toObject, 'function');
+    const obj = u.toObject();
+    assert.equal(obj.username, 't1');
+    assert.equal(obj.save, undefined, 'toObject 结果不应带 save');
+    // JSON.stringify 不产生循环或方法泄漏
+    const s = JSON.stringify(u);
+    assert.ok(!s.includes('"save"') && !s.includes('"toObject"'));
+  });
+
+  it('select("+secret") 取回敏感字段且不裁剪其它字段', async () => {
+    const PgAibotBot = (await import('../src/db/postgres/models.mjs')).PgAibotBot;
+    await PgAibotBot.create({ userId: 'u1', botId: 'sec1', botSecret: 'SECRET', label: 'L', status: 'active' });
+    const plain = await PgAibotBot.findOne({ botId: 'sec1' }).lean();
+    assert.equal(plain.botSecret, undefined, '默认隐藏');
+    const withSecret = await PgAibotBot.findOne({ botId: 'sec1' }).select('+botSecret').lean();
+    assert.equal(withSecret.botSecret, 'SECRET');
+    assert.equal(withSecret.label, 'L', '+field 不应裁剪其它字段');
+  });
 });

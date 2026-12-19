@@ -4,6 +4,25 @@ import { query, newObjectId, getJsonbColumns, castJsonb } from './connection.mjs
 import { buildWhere, buildOrderBy, excludedFields } from './queryBuilder.mjs';
 import { translatePipeline } from './aggregate.mjs';
 
+// 表是否有指定列（缓存，避免每次 save() 都查元数据）
+const columnCache = new Map();
+async function hasColumn(table, column) {
+  const key = `${table}.${column}`;
+  if (columnCache.has(key)) return columnCache.get(key);
+  try {
+    const res = await query(
+      `SELECT 1 FROM information_schema.columns
+        WHERE table_schema='public' AND table_name=$1 AND column_name=$2 LIMIT 1`,
+      [table, column],
+    );
+    const ok = res.rows.length > 0;
+    columnCache.set(key, ok);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 const snake = (f) => f.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase());
 const camel = (f) => f.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
 
@@ -33,16 +52,22 @@ export function createModel(table, opts = {}) {
   const strip = (doc, extra = []) => {
     if (!doc) return doc;
     // 包含模式：'a b c' 只保留这些字段（附 _id）
-    const include = extra.find((e) => e && typeof e === 'object' && Array.isArray(e.__include));
+    // 但注意 '+field' 表示“额外包含敏感字段”，不是“只留这些字段”
+    const include = extra.find((e) => e && typeof e === 'object' && Array.isArray(e.__include) && !e.__plus);
     if (include) {
       const keep = new Set(['_id', ...include.__include.map(camel)]);
       const picked = {};
       for (const [k, v] of Object.entries(doc)) if (keep.has(k)) picked[k] = v;
       return picked;
     }
+    // '+secretField'：仅取消该字段的敏感剔除，其余字段全保留（Mongo 语义）
+    const plusFields = extra
+      .filter((e) => e && typeof e === 'object' && Array.isArray(e.__include) && e.__plus)
+      .flatMap((e) => e.__include.map(camel));
     // sensitive 配置可能是蛇形（password_hash）或驼峰（passwordHash），统一转驼峰匹配
     const flags = extra.filter((e) => typeof e === 'string');
-    const drop = [...sensitive.map(camel), ...flags.map(camel)];
+    const drop = [...sensitive.map(camel), ...flags.map(camel)]
+      .filter((f) => !plusFields.includes(f));
     if (!drop.length) return doc;
     const copy = { ...doc };
     for (const f of drop) delete copy[f];
@@ -50,7 +75,51 @@ export function createModel(table, opts = {}) {
   };
 
   const withMethods = (doc) => {
-    if (!doc || !Object.keys(methods).length) return doc;
+    if (!doc) return doc;
+    // toObject / toJSON：Mongoose 文档自带，业务里有直接调用（如 {...x.toObject()}）。
+    // PG 文档本身即纯对象，返回浅拷贝的普通对象即可（去掉不可枚举的 save 等方法）。
+    const plain = () => ({ ...doc });
+    if (!Object.prototype.hasOwnProperty.call(doc, 'toObject')) {
+      Object.defineProperty(doc, 'toObject', { value: plain, enumerable: false, configurable: true });
+    }
+    if (!Object.prototype.hasOwnProperty.call(doc, 'toJSON')) {
+      Object.defineProperty(doc, 'toJSON', { value: plain, enumerable: false, configurable: true });
+    }
+    // 注入 save()：Mongoose 文档的实例方法，业务代码大量使用
+    // （如 item.competitorHotels = xxx; await item.save()）。
+    // PG 返回纯对象没有该方法，这里补一个等价的实现：
+    // 取当前对象所有可枚举字段，按 _id 更新回表。
+    if (!Object.prototype.hasOwnProperty.call(doc, 'save')) {
+      Object.defineProperty(doc, 'save', {
+        value: async function save() {
+          const id = this._id;
+          if (!id) throw new Error('save() 需要 _id');
+          const jsonbSet = await getJsonbColumns(table);
+          const sets = [];
+          const params = [];
+          let i = 1;
+          for (const [k, v] of Object.entries(this)) {
+            if (k === '_id' || typeof v === 'function') continue;
+            // createdAt/updatedAt 由数据库维护，不参与 SET（否则与下方 now() 重复赋值）
+            if (k === 'createdAt' || k === 'updatedAt') continue;
+            const column = snake(k);
+            sets.push(`"${column}" = $${i}`);
+            params.push(castJsonb(column, v, jsonbSet));
+            i += 1;
+          }
+          // 有 updated_at 列的表自动刷新（迁移后所有表都有）
+          const hasUpdatedAt = await hasColumn(table, 'updated_at');
+          if (hasUpdatedAt && sets.length) sets.push(`"updated_at" = now()`);
+          if (!sets.length) return this;
+          params.push(id);
+          await query(`UPDATE "${table}" SET ${sets.join(', ')} WHERE "_id" = $${i}`, params);
+          return this;
+        },
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    if (!Object.keys(methods).length) return doc;
     for (const [name, fn] of Object.entries(methods)) {
       // 用 defineProperty 避免被序列化进 JSON 响应
       Object.defineProperty(doc, name, {
@@ -89,10 +158,12 @@ export function createModel(table, opts = {}) {
           // Mongo 语义：'+field' 表示显式包含（用于 select:false 的字段），
           // 这里等同于普通包含；'-field' 为排除。
           const excludes = parts.filter((p) => p.startsWith('-')).map((p) => p.slice(1));
-          const includes = parts
-            .filter((p) => !p.startsWith('-'))
-            .map((p) => (p.startsWith('+') ? p.slice(1) : p));
+          const plusFields = parts.filter((p) => p.startsWith('+')).map((p) => p.slice(1));
+          const includes = parts.filter((p) => !p.startsWith('-') && !p.startsWith('+'));
           if (excludes.length) extra.push(...excludes);
+          // '+x' 只取消敏感剔除，不限制其它字段
+          if (plusFields.length) extra.push({ __include: plusFields, __plus: true });
+          // 普通包含（'a b c'）才做字段裁剪
           if (includes.length) extra.push({ __include: includes });
         }
         return q;

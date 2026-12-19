@@ -21,6 +21,22 @@ export async function getModel(name) {
   return mod.default;
 }
 
+/**
+ * 按驱动解析模型（异步）。
+ * 用于替代 daemon/wsManager 里 `mongoose.models.X || import(...)` 的写法：
+ * 那种写法在 Mongoose 已注册时会短路返回 Mongoose 模型，
+ * 从而在 DB_DRIVER=postgres 下错误地连回 MongoDB。
+ * 注意：这里始终走模型文件的默认导出，多一层缓存避免重复 import。
+ */
+const modelCache = new Map();
+export async function resolveModel(name) {
+  if (modelCache.has(name)) return modelCache.get(name);
+  const mod = await import(`../models/${name}.mjs`);
+  const model = mod.default;
+  modelCache.set(name, model);
+  return model;
+}
+
 export async function connectDatabase() {
   if (usePostgres) {
     const { connectPostgres } = await import('./postgres/connection.mjs');
@@ -41,7 +57,8 @@ export async function ensureSchema() {
   const sql = fs.readFileSync(path.join(dir, 'postgres', 'schema.sql'), 'utf8');
   await query(sql);
   // CREATE TABLE IF NOT EXISTS 不会给已存在的表补列，需显式幂等迁移
-  const { migrateAddColumns } = await import('./postgres/migrate.mjs');
+  const { migrateAddColumns, migrateAddIndexes } = await import('./postgres/migrate.mjs');
   await migrateAddColumns();
+  await migrateAddIndexes();
   console.log('✓ PostgreSQL schema 已就绪');
 }
