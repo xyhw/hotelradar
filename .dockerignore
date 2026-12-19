@@ -1,0 +1,30 @@
+# 构建上下文瘦身：只保留 Dockerfile.app 真正需要的目录
+.git
+.gitignore
+.codex
+_archive
+admin
+deploy
+desktop
+docs
+ops
+specs
+*.md
+
+# 依赖与产物（容器内会自己装/构建）
+**/node_modules
+**/dist
+**/.vite
+**/coverage
+**/target
+
+# 本地数据与密钥
+**/.env
+**/.env.local
+**/.env.production
+backend/data/ctrip-profile
+backend/data/ctrip-profiles
+backend/data/ctrip-scrape
+backend/data/exports
+backend/data/reports
+backend/src/dev

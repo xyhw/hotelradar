@@ -12,7 +12,13 @@ services:
       PORT: 3000
       MONGODB_URI: mongodb://mongo:27017/hotelradar
       JWT_SECRET: ${JWT_SECRET:-change-me-in-prod}
+      JWT_EXPIRES: ${JWT_EXPIRES:-30d}
       ENABLE_SCHEDULER: ${ENABLE_SCHEDULER:-true}
+      # 云端携程采集已下线（改为桌面端本地采集）；置 true 可回滚
+      CLOUD_CTRIP_ENABLED: ${CLOUD_CTRIP_ENABLED:-false}
+      # 桌面端固定 IP 访问，允许跨域；正式上 HTTPS 后收敛为具体域名
+      CORS_ORIGIN: ${CORS_ORIGIN:-*}
+      H5_BASE_URL: ${H5_BASE_URL:-http://113.44.133.77:3000}
       REDIS_DISABLED: ${REDIS_DISABLED:-true}
       WX_APPID: ${WX_APPID:-test}
       WX_SECRET: ${WX_SECRET:-test}
@@ -27,8 +33,8 @@ services:
     image: mongo:7
     container_name: hotelradar-mongo-min
     restart: unless-stopped
-    ports:
-      - "27018:27017"
+    # 不映射到宿主机公网端口：仅 app 容器通过内部网络访问 mongodb://mongo:27017。
+    # 需要本机调试时临时用 docker exec 连接，避免无认证 MongoDB 暴露公网被扫描。
     volumes:
       - mongo_data_min:/data/db
 
