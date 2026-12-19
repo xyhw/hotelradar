@@ -7,6 +7,9 @@ services:
     restart: unless-stopped
     ports:
       - "3000:3000"
+    volumes:
+      # 运行期写入的报表/导出持久化，避免容器重建后丢失
+      - app_data_min:/app/data
     environment:
       NODE_ENV: production
       PORT: 3000
@@ -40,3 +43,4 @@ services:
 
 volumes:
   mongo_data_min:
+  app_data_min:
