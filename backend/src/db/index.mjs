@@ -1,0 +1,44 @@
+// 数据库驱动选择：DB_DRIVER=mongo（默认）| postgres
+// 未设置 PG_URL 时强制回落 mongo，避免配置缺失导致启动失败
+import mongoose from 'mongoose';
+
+export const DB_DRIVER =
+  String(process.env.DB_DRIVER || 'mongo').toLowerCase() === 'postgres' && process.env.PG_URL
+    ? 'postgres'
+    : 'mongo';
+
+export const usePostgres = DB_DRIVER === 'postgres';
+
+/** 按需取模型：业务代码统一通过它拿，便于切换 */
+export async function getModel(name) {
+  if (usePostgres) {
+    const { pgModels } = await import('./postgres/models.mjs');
+    const model = pgModels[name];
+    if (!model) throw new Error(`PostgreSQL 模型未实现: ${name}`);
+    return model;
+  }
+  const mod = await import(`../models/${name}.mjs`);
+  return mod.default;
+}
+
+export async function connectDatabase() {
+  if (usePostgres) {
+    const { connectPostgres } = await import('./postgres/connection.mjs');
+    await connectPostgres();
+    return;
+  }
+  const { connectDB } = await import('../config/db.mjs');
+  await connectDB();
+}
+
+export async function ensureSchema() {
+  if (!usePostgres) return;
+  const { query } = await import('./postgres/connection.mjs');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const sql = fs.readFileSync(path.join(dir, 'postgres', 'schema.sql'), 'utf8');
+  await query(sql);
+  console.log('✓ PostgreSQL schema 已就绪');
+}
