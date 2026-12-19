@@ -66,6 +66,8 @@ app.use(helmet({
     useDefaults: true,
     directives: {
       ...(useHttpsHeaders ? { upgradeInsecureRequests: [] } : { upgradeInsecureRequests: null }),
+      // Vant 图标字体托管在 at.alicdn.com，CSP 需显式放行 http/https 字体源
+      fontSrc: ["'self'", 'https:', 'http:', 'data:'],
     },
   },
 }));
