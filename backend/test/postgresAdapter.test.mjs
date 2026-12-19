@@ -120,4 +120,53 @@ describe('postgres adapter', { skip: skip ? '未配置 PG_URL' : false }, () => 
     assert.equal(del._id, j._id);
     assert.equal(await PgScrapeJob.countDocuments({ _id: j._id }), 0);
   });
+
+  it('聚合：$group + $sum + $cond', async () => {
+    const m = await import('../src/db/postgres/models.mjs');
+    const PgMonitorList = m.PgMonitorList;
+    await PgMonitorList.create({ userId: 'u1', hotelId: 'g1', providerId: 'ctrip', isActive: true });
+    await PgMonitorList.create({ userId: 'u1', hotelId: 'g2', providerId: 'ctrip', isActive: false });
+    const rows = await PgMonitorList.aggregate([
+      {
+        $group: {
+          _id: '$providerId',
+          cnt: { $sum: 1 },
+          activeCnt: { $sum: { $cond: [{ $eq: ['$isActive', true] }, 1, 0] } },
+        },
+      },
+    ]);
+    const ctrip = rows.find((r) => r._id === 'ctrip');
+    assert.equal(ctrip.cnt, 2);
+    assert.equal(ctrip.activeCnt, 1);
+    // 关键：聚合数值必须是 number，不能是 PG 的字符串
+    assert.equal(typeof ctrip.cnt, 'number');
+  });
+
+  it('聚合：$match + $max / $sort / $limit / $count', async () => {
+    const PgScrapeRecord = (await import('../src/db/postgres/models.mjs')).PgScrapeRecord;
+    await PgScrapeRecord.create({ userId: 'u1', hotelId: 'agg1', providerId: 'ctrip', providerHotelId: '1', date: '2026-12-19', minPrice: 100 });
+    await PgScrapeRecord.create({ userId: 'u1', hotelId: 'agg1', providerId: 'ctrip', providerHotelId: '1', date: '2026-12-20', minPrice: 300 });
+
+    const maxRows = await PgScrapeRecord.aggregate([
+      { $match: { hotelId: 'agg1' } },
+      { $group: { _id: '$hotelId', maxPrice: { $max: '$minPrice' } } },
+    ]);
+    assert.equal(maxRows[0].maxPrice, 300);
+
+    const sorted = await PgScrapeRecord.aggregate([{ $sort: { date: -1 } }, { $limit: 1 }]);
+    assert.equal(sorted.length, 1);
+    assert.equal(sorted[0].date, '2026-12-20');
+
+    const counted = await PgScrapeRecord.aggregate([{ $count: 'total' }]);
+    assert.equal(typeof counted[0].total, 'number');
+    assert.ok(counted[0].total >= 2);
+  });
+
+  it('未知聚合表达式必须显式报错（不静默返回错误数据）', async () => {
+    const PgUser = (await import('../src/db/postgres/models.mjs')).PgUser;
+    await assert.rejects(
+      () => PgUser.aggregate([{ $group: { _id: null, x: { $unsupportedOp: '$username' } } }]),
+      /暂未支持/,
+    );
+  });
 });

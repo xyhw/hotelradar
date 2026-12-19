@@ -1,0 +1,130 @@
+// Mongoose 聚合管道 → SQL 翻译器
+// 支持最常见的 stage 组合；遇到无法安全翻译的表达式会抛错，
+// 由调用方决定降级策略（绝不静默返回错误数据）。
+import { toSnake, buildWhere } from './queryBuilder.mjs';
+
+const snake = (f) => f.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase());
+const snakePath = (p) => p.replace(/^\$/, '').split('.').map(snake).join('.');
+
+/** 把 Mongo 表达式翻译成 SQL 片段 */
+function expr(node, alias) {
+  if (typeof node === 'string') {
+    if (node.startsWith('$')) return `"${snakePath(node)}"`;
+    return `'${node.replace(/'/g, "''")}'`;
+  }
+  if (typeof node === 'number') return String(node);
+  if (typeof node === 'boolean') return node ? 'TRUE' : 'FALSE';
+  if (node === null) return 'NULL';
+  if (Array.isArray(node)) return `(${node.map((n) => expr(n, alias)).join(', ')})`;
+
+  const [op, arg] = Object.entries(node)[0] || [];
+  const a = (x) => expr(x, alias);
+
+  switch (op) {
+    case '$ifNull': return `COALESCE(${a(arg[0])}, ${a(arg[1])})`;
+    case '$sum': return Array.isArray(arg) ? `(${arg.map(a).join(' + ')})` : `SUM(${a(arg)})`;
+    case '$avg': return `AVG(${a(arg)})`;
+    case '$max': return `MAX(${a(arg)})`;
+    case '$min': return `MIN(${a(arg)})`;
+    case '$addToSet': return `jsonb_agg(DISTINCT ${a(arg)})`;
+    case '$push': return `jsonb_agg(${a(arg)})`;
+    case '$first': return `(array_agg(${a(arg)}))[1]`;
+    case '$last': return `(array_agg(${a(arg)}))[array_length(array_agg(${a(arg)}), 1)]`;
+    case '$size': return `jsonb_array_length(${a(arg)})`;
+    case '$eq': return `(${a(arg[0])} = ${a(arg[1])})`;
+    case '$ne': return `(${a(arg[0])} IS DISTINCT FROM ${a(arg[1])})`;
+    case '$gt': return `(${a(arg[0])} > ${a(arg[1])})`;
+    case '$gte': return `(${a(arg[0])} >= ${a(arg[1])})`;
+    case '$lt': return `(${a(arg[0])} < ${a(arg[1])})`;
+    case '$lte': return `(${a(arg[0])} <= ${a(arg[1])})`;
+    case '$and': return `(${arg.map(a).join(' AND ')})`;
+    case '$or': return `(${arg.map(a).join(' OR ')})`;
+    case '$not': return `(NOT ${a(arg)})`;
+    case '$in': return `(${a(arg[0])} IN (${arg[1].map(a).join(', ')}))`;
+    case '$cond':
+      // $cond: [cond, then, else] 或 { if, then, else }
+      if (Array.isArray(arg)) return `(CASE WHEN ${a(arg[0])} THEN ${a(arg[1])} ELSE ${a(arg[2])} END)`;
+      return `(CASE WHEN ${a(arg.if)} THEN ${a(arg.then)} ELSE ${a(arg.else)} END)`;
+    case '$regexMatch':
+      return `(${a(arg.input)} ~* ${a(arg.regex)}${arg.options ? '' : ''})`;
+    case '$toString': return `(${a(arg)}::text)`;
+    case '$toLower': return `lower(${a(arg)})`;
+    case '$multiply': return `(${arg.map(a).join(' * ')})`;
+    case '$divide': return `(${a(arg[0])} / NULLIF(${a(arg[1])}, 0))`;
+    case '$subtract': return `(${a(arg[0])} - ${a(arg[1])})`;
+    case '$add': return `(${arg.map(a).join(' + ')})`;
+    default:
+      throw new Error(`聚合表达式暂未支持: ${op}`);
+  }
+}
+
+/**
+ * 把聚合管道翻译为 SQL。
+ * @param {string} table
+ * @param {Array} pipeline
+ * @returns {{ sql: string, values: any[] }}
+ */
+export function translatePipeline(table, pipeline) {
+  let where = 'TRUE';
+  let groupBy = null;
+  let having = null;
+  let select = null;
+  let order = '';
+  let limit = '';
+  const values = [];
+  let idx = 1;
+
+  for (const stage of pipeline) {
+    const [op, arg] = Object.entries(stage)[0] || [];
+
+    if (op === '$match') {
+      const built = buildWhere(arg, idx);
+      where = where === 'TRUE' ? built.sql : `(${where}) AND (${built.sql})`;
+      values.push(...built.values);
+      idx += built.values.length;
+      continue;
+    }
+
+    if (op === '$group') {
+      const fields = [];
+      const groups = [];
+      for (const [k, v] of Object.entries(arg)) {
+        if (k === '_id') {
+          if (v === null) continue;
+          const sql = expr(v, null);
+          fields.push(`${sql} AS _id`);
+          groups.push(sql);
+        } else {
+          fields.push(`${expr(v, k)} AS "${snake(k)}"`);
+        }
+      }
+      select = fields.join(', ');
+      if (groups.length) groupBy = groups.join(', ');
+      continue;
+    }
+
+    if (op === '$sort') {
+      const parts = Object.entries(arg).map(([k, dir]) => `"${snakePath(k)}" ${Number(dir) < 0 ? 'DESC' : 'ASC'}`);
+      order = ` ORDER BY ${parts.join(', ')}`;
+      continue;
+    }
+
+    if (op === '$limit') { limit = ` LIMIT ${Number(arg)}`; continue; }
+    if (op === '$skip') { limit = ` OFFSET ${Number(arg)}${limit}`; continue; }
+
+    if (op === '$count') {
+      select = 'count(*)::int AS "' + snake(String(arg)) + '"';
+      continue;
+    }
+
+    throw new Error(`聚合 stage 暂未支持: ${op}`);
+  }
+
+  const cols = select || '*';
+  let sql = `SELECT ${cols} FROM "${table}" WHERE ${where}`;
+  if (groupBy) sql += ` GROUP BY ${groupBy}`;
+  if (having) sql += ` HAVING ${having}`;
+  sql += order + limit;
+  return { sql, values };
+}
+

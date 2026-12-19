@@ -2,6 +2,7 @@
 // 目标：提供与 Mongoose 同形的 API，让原有业务代码尽量少改
 import { query, newObjectId } from './connection.mjs';
 import { buildWhere, buildOrderBy, excludedFields } from './queryBuilder.mjs';
+import { translatePipeline } from './aggregate.mjs';
 
 const snake = (f) => f.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase());
 const camel = (f) => f.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
@@ -250,6 +251,29 @@ export function createModel(table, opts = {}) {
       const { sql, values } = buildWhere(filter);
       const res = await query(`DELETE FROM "${table}" WHERE ${sql}`, values);
       return { deletedCount: res.rowCount };
+    },
+
+    /**
+     * 聚合管道。支持常用 stage；遇到未支持表达式会抛错，
+     * 调用方据此降级或改用专用查询（绝不静默返回错误数据）。
+     */
+    async aggregate(pipeline = []) {
+      const { sql, values } = translatePipeline(table, pipeline);
+      const res = await query(sql, values);
+      return res.rows.map((r) => {
+        // 聚合结果的列名已是 snake，转回驼峰；_id 保持
+        const out = {};
+        for (const [k, v] of Object.entries(r)) {
+          // PG 的 count/sum 默认返回字符串（bigint / numeric），转成 number 与 Mongo 一致
+          let val = v;
+          if (typeof v === 'string' && /^-?\d+(\.\d+)?$/.test(v)) {
+            const n = Number(v);
+            if (Number.isSafeInteger(n) || Number.isFinite(n)) val = n;
+          }
+          out[k === '_id' ? '_id' : camel(k)] = val;
+        }
+        return out;
+      });
     },
   };
 
