@@ -1,4 +1,5 @@
-﻿# 统一换行符，避免 shell 脚本在 Linux 容器内因 CRLF 执行失败
+# Force LF for scripts/code so container entrypoint works
 *.sh text eol=lf
 *.mjs text eol=lf
 *.js text eol=lf
+*.json text eol=lf
