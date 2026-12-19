@@ -85,8 +85,12 @@ export function createModel(table, opts = {}) {
       select: (s) => {
         if (typeof s === 'string') {
           const parts = s.split(/\s+/).filter(Boolean);
+          // Mongo 语义：'+field' 表示显式包含（用于 select:false 的字段），
+          // 这里等同于普通包含；'-field' 为排除。
           const excludes = parts.filter((p) => p.startsWith('-')).map((p) => p.slice(1));
-          const includes = parts.filter((p) => !p.startsWith('-'));
+          const includes = parts
+            .filter((p) => !p.startsWith('-'))
+            .map((p) => (p.startsWith('+') ? p.slice(1) : p));
           if (excludes.length) extra.push(...excludes);
           if (includes.length) extra.push({ __include: includes });
         }

@@ -2,7 +2,10 @@
 // 每个模型通过通用工厂生成，行为与 Mongoose 常用 API 对齐
 import { createModel } from './modelFactory.mjs';
 
-export const PgUser = createModel('users', { sensitive: ['password_hash'] });
+// 注意：Mongo 的 User schema 未对 passwordHash 设 select:false，
+// 登录流程依赖直接读取该字段，因此这里不能默认剔除（必须与 Mongo 行为一致）。
+// 接口层不应把 user 文档整体回传，由各路由自行挑选字段。
+export const PgUser = createModel('users');
 export const PgUserGroup = createModel('user_groups');
 export const PgHotel = createModel('hotels');
 export const PgMonitorList = createModel('monitor_lists');
