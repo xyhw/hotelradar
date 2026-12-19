@@ -5,6 +5,30 @@ const { Pool } = pg;
 
 let pool = null;
 
+// 缓存每张表里类型为 jsonb 的列名。首次使用时从 PG 元数据读取，
+// 避免在代码里硬编码列名导致遗漏（曾因漏掉某列报 invalid input syntax for type json）。
+const jsonbColumnsCache = new Map();
+
+export async function getJsonbColumns(table) {
+  if (jsonbColumnsCache.has(table)) return jsonbColumnsCache.get(table);
+  const res = await query(
+    `SELECT column_name FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = $1 AND data_type = 'jsonb'`,
+    [table],
+  );
+  const set = new Set(res.rows.map((r) => r.column_name));
+  jsonbColumnsCache.set(table, set);
+  return set;
+}
+
+/** 把值转成 pg 能接受的 JSONB 参数（依据真实表结构判断，不靠硬编码） */
+export function castJsonb(column, value, jsonbSet) {
+  if (value === undefined || value === null) return value;
+  if (!jsonbSet || !jsonbSet.has(column)) return value;
+  if (typeof value === 'string') return value; // 已是 JSON 字符串
+  return JSON.stringify(value);
+}
+
 export function getPool() {
   if (pool) return pool;
   const connectionString = process.env.PG_URL;

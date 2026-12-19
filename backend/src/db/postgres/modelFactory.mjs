@@ -1,29 +1,12 @@
 // 通用 PG 模型工厂：一次实现，26 张表复用
 // 目标：提供与 Mongoose 同形的 API，让原有业务代码尽量少改
-import { query, newObjectId } from './connection.mjs';
+import { query, newObjectId, getJsonbColumns, castJsonb } from './connection.mjs';
 import { buildWhere, buildOrderBy, excludedFields } from './queryBuilder.mjs';
 import { translatePipeline } from './aggregate.mjs';
 
 const snake = (f) => f.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase());
 const camel = (f) => f.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
 
-// 需要按 JSONB 写入的列：对象/数组直接交给 pg 会报 invalid input syntax for type json，
-// 必须先 JSON.stringify。这里按名字识别常见的嵌套字段。
-const JSONB_COLUMNS = new Set([
-  'auth_providers', 'notification_config', 'entitlements', 'user_ids',
-  'tags', 'candidates', 'competitors', 'pull_coordinates', 'hotel_meta',
-  'rooms', 'future_prices', 'nearby', 'point_advice', 'local_client',
-  'competitor_hotel_ids', 'competitor_results', 'basis', 'meta', 'detail',
-  'value', 'payload', 'advice', 'reason_signals', 'pattern_keys', 'location',
-]);
-
-/** 把值转成 pg 能接受的 JSONB 参数 */
-function castValue(column, value) {
-  if (value === undefined || value === null) return value;
-  if (!JSONB_COLUMNS.has(column)) return value;
-  if (typeof value === 'string') return value; // 已是 JSON 字符串
-  return JSON.stringify(value);
-}
 
 /** PG row → 文档（驼峰字段，保留 _id） */
 export function rowToDoc(row) {
@@ -179,6 +162,7 @@ export function createModel(table, opts = {}) {
     async create(doc) {
       const full = { ...doc };
       if (!full._id) full._id = doc._id || newObjectId();
+      const jsonbSet = await getJsonbColumns(table);
 
       const cols = [];
       const params = [full._id];
@@ -188,7 +172,7 @@ export function createModel(table, opts = {}) {
         if (k === '_id') continue;
         const column = snake(k);
         cols.push(`"${column}"`);
-        params.push(castValue(column, v));
+        params.push(castJsonb(column, v, jsonbSet));
         marks.push(`$${i}`);
         i += 1;
       }
@@ -208,7 +192,7 @@ export function createModel(table, opts = {}) {
 
     // 单语句 UPDATE ... RETURNING 原子，等价 Mongo findOneAndUpdate
     async findOneAndUpdate(filter = {}, update = {}, o = {}) {
-      const { setSql, setParams, nextIndex } = buildSet(update);
+      const { setSql, setParams, nextIndex } = await buildSet(update, table);
       const { sql, values } = buildWhere(filter, nextIndex);
       const res = await query(
         `UPDATE "${table}" SET ${setSql} WHERE ctid = (
@@ -229,14 +213,14 @@ export function createModel(table, opts = {}) {
     },
 
     async updateOne(filter = {}, update = {}) {
-      const { setSql, setParams, nextIndex } = buildSet(update);
+      const { setSql, setParams, nextIndex } = await buildSet(update, table);
       const { sql, values } = buildWhere(filter, nextIndex);
       const res = await query(`UPDATE "${table}" SET ${setSql} WHERE ${sql}`, [...setParams, ...values]);
       return { matchedCount: res.rowCount, modifiedCount: res.rowCount };
     },
 
     async updateMany(filter = {}, update = {}) {
-      const { setSql, setParams, nextIndex } = buildSet(update);
+      const { setSql, setParams, nextIndex } = await buildSet(update, table);
       const { sql, values } = buildWhere(filter, nextIndex);
       const res = await query(`UPDATE "${table}" SET ${setSql} WHERE ${sql}`, [...setParams, ...values]);
       return { matchedCount: res.rowCount, modifiedCount: res.rowCount };
@@ -285,15 +269,18 @@ export function createModel(table, opts = {}) {
 }
 
 /** 生成 UPDATE 的 SET 子句，支持 $set/$inc/直接字段 */
-function buildSet(update = {}) {
+async function buildSet(update = {}, table) {
   const sets = [];
   const params = [];
   let i = 1;
+  const jsonbSet = table ? await getJsonbColumns(table) : null;
 
   const direct = Object.fromEntries(Object.entries(update).filter(([k]) => !k.startsWith('$')));
   for (const [k, v] of Object.entries({ ...direct, ...(update.$set || {}) })) {
-    sets.push(`"${snake(k)}" = $${i}`);
-    params.push(v);
+    const column = snake(k);
+    sets.push(`"${column}" = $${i}`);
+    // JSONB 列的对象/数组必须先 JSON.stringify，否则 pg 报 invalid input syntax for type json
+    params.push(castJsonb(column, v, jsonbSet));
     i += 1;
   }
   for (const [k, v] of Object.entries(update.$inc || {})) {
