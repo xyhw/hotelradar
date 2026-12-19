@@ -29,6 +29,7 @@ ENV PORT=3000
 # backend runtime files
 COPY --from=backend-deps /build/backend/node_modules ./node_modules
 COPY backend/src ./src
+COPY backend/scripts ./scripts
 COPY backend/package*.json ./
 COPY backend/config ./config
 COPY backend/data/chinaCitiesCoords.json ./seed-data/chinaCitiesCoords.json
