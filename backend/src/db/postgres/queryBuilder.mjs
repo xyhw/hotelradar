@@ -10,9 +10,23 @@ export function toSnake(name) {
 const SAFE_COLUMN = /^[a-z_][a-z0-9_]*$/;
 
 function col(field) {
+  // 嵌套路径（pointAdvice.summary / localClient.idempotencyKey）→ JSONB 取路径
+  // 注意：JSONB 内部按原对象序列化，键名保持驼峰（不做 snake 转换）
+  if (field.includes('.')) {
+    const parts = field.split('.');
+    if (!parts.every((p) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(p))) throw new Error(`非法嵌套字段: ${field}`);
+    const head = toSnake(parts[0]);      // 顶层列名仍是蛇形
+    const rest = parts.slice(1);         // JSONB 内部键保持驼峰
+    return `"${head}"#>>'{${rest.join(',')}}'`;
+  }
   const snake = toSnake(field);
   if (!SAFE_COLUMN.test(snake)) throw new Error(`非法字段名: ${field}`);
   return `"${snake}"`;
+}
+
+// 嵌套路径在 WHERE 里返回 TEXT，比较数值时需显式转换
+function needsNumeric(row) {
+  return row.op === '$gte' || row.op === '$gt' || row.op === '$lte' || row.op === '$lt';
 }
 
 /**
@@ -40,26 +54,52 @@ export function buildWhere(filter = {}, startIndex = 1) {
       }
       if (key.startsWith('$')) continue; // 不支持的顶层操作符跳过
 
-      // _id 直接对应主键
-      const column = key === '_id' ? '"\_id"' : col(key);
+      // _id 直接对应主键；嵌套路径走 JSONB #>>
+      const nested = key.includes('.');
+      const column = key === '_id' ? '"_id"' : col(key);
 
       if (raw !== null && typeof raw === 'object' && !Array.isArray(raw) && !(raw instanceof Date)) {
         for (const [op, val] of Object.entries(raw)) {
           switch (op) {
             case '$in':
               if (!Array.isArray(val) || !val.length) { parts.push('FALSE'); break; }
-              values.push(val); parts.push(`${column} = ANY($${idx}::text[])`); idx += 1; break;
+              values.push(val.map(String));
+              parts.push(nested
+                ? `${column} = ANY($${idx}::text[])`
+                : `${column} = ANY($${idx})`);
+              idx += 1;
+              break;
             case '$nin':
+              // Mongo 语义：字段值不在列表内（含字段缺失也算“不在”）
               if (!Array.isArray(val) || !val.length) break;
-              values.push(val); parts.push(`(${column} IS NULL OR NOT (${column} = ANY($${idx}::text[])))`); idx += 1; break;
+              values.push(nested ? val.map(String) : val);
+              parts.push(`(${column} IS NULL OR NOT (${column} = ANY($${idx}::text[])))`);
+              idx += 1;
+              break;
             case '$ne':
               values.push(val); parts.push(`(${column} IS DISTINCT FROM $${idx})`); idx += 1; break;
-            case '$gte': values.push(val); parts.push(`${column} >= $${idx}`); idx += 1; break;
-            case '$gt':  values.push(val); parts.push(`${column} > $${idx}`); idx += 1; break;
-            case '$lte': values.push(val); parts.push(`${column} <= $${idx}`); idx += 1; break;
-            case '$lt':  values.push(val); parts.push(`${column} < $${idx}`); idx += 1; break;
+            case '$gte':
+            case '$gt':
+            case '$lte':
+            case '$lt': {
+              const symbol = { $gte: '>=', $gt: '>', $lte: '<=', $lt: '<' }[op];
+              values.push(val);
+              parts.push(nested
+                ? `(${column})::numeric ${symbol} $${idx}`
+                : `${column} ${symbol} $${idx}`);
+              idx += 1;
+              break;
+            }
             case '$exists':
-              parts.push(val ? `${column} IS NOT NULL` : `${column} IS NULL`); break;
+              if (nested) {
+                // JSONB 路径不存在时 #>> 返回 NULL
+                parts.push(val
+                  ? `(${column} IS NOT NULL)`
+                  : `(${column} IS NULL)`);
+              } else {
+                parts.push(val ? `${column} IS NOT NULL` : `${column} IS NULL`);
+              }
+              break;
             case '$regex':
               values.push(String(val)); parts.push(`${column} ~* $${idx}`); idx += 1; break;
             default: break;

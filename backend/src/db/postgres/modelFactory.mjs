@@ -45,8 +45,17 @@ export function createModel(table, opts = {}) {
 
   const strip = (doc, extra = []) => {
     if (!doc) return doc;
+    // 包含模式：'a b c' 只保留这些字段（附 _id）
+    const include = extra.find((e) => e && typeof e === 'object' && Array.isArray(e.__include));
+    if (include) {
+      const keep = new Set(['_id', ...include.__include.map(camel)]);
+      const picked = {};
+      for (const [k, v] of Object.entries(doc)) if (keep.has(k)) picked[k] = v;
+      return picked;
+    }
     // sensitive 配置可能是蛇形（password_hash）或驼峰（passwordHash），统一转驼峰匹配
-    const drop = [...sensitive.map(camel), ...extra.map(camel)];
+    const flags = extra.filter((e) => typeof e === 'string');
+    const drop = [...sensitive.map(camel), ...flags.map(camel)];
     if (!drop.length) return doc;
     const copy = { ...doc };
     for (const f of drop) delete copy[f];
@@ -56,15 +65,37 @@ export function createModel(table, opts = {}) {
   const materialize = (rows, extra) =>
     Array.isArray(rows) ? rows.map((r) => strip(rowToDoc(r), extra)) : strip(rowToDoc(rows), extra);
 
-  function chain(promise, extra = []) {
+  /**
+   * 惰性链式查询：.sort/.limit/.skip/.select 先累积，await 时才真正执行 SQL。
+   * @param {(opts) => Promise} executor 接收 {sort, limit, skip}，返回行数据
+   */
+  function lazy(executor) {
+    const opts = { sort: null, limit: 0, skip: 0 };
+    const extra = [];
+    let promise = null;
+
+    const run = () => {
+      if (!promise) promise = executor(opts).then((rows) => materialize(rows, extra));
+      return promise;
+    };
+
     const q = {
       lean: () => q,
-      select: (s) => q,
-      sort: () => q,
-      limit: () => q,
-      skip: () => q,
-      then: (res, rej) => promise.then((v) => (res ? res(materialize(v, extra)) : materialize(v, extra)), rej),
-      catch: (fn) => promise.catch(fn),
+      select: (s) => {
+        if (typeof s === 'string') {
+          const parts = s.split(/\s+/).filter(Boolean);
+          const excludes = parts.filter((p) => p.startsWith('-')).map((p) => p.slice(1));
+          const includes = parts.filter((p) => !p.startsWith('-'));
+          if (excludes.length) extra.push(...excludes);
+          if (includes.length) extra.push({ __include: includes });
+        }
+        return q;
+      },
+      sort: (s) => { opts.sort = s; return q; },
+      limit: (n) => { opts.limit = Number(n) || 0; return q; },
+      skip: (n) => { opts.skip = Number(n) || 0; return q; },
+      then: (res, rej) => run().then(res, rej),
+      catch: (fn) => run().catch(fn),
     };
     return q;
   }
@@ -72,30 +103,56 @@ export function createModel(table, opts = {}) {
   const model = {
     table,
 
-    /** 返回数组（已 lean） */
-    async find(filter = {}) {
+    /** 返回可链式对象，本身可 await（等价 Mongoose find） */
+    find(filter = {}) {
+      const { sql, values } = buildWhere(filter);
+      return lazy(async (o) => {
+        let s = `SELECT * FROM "${table}" WHERE ${sql}`;
+        s += buildOrderBy(o.sort);
+        if (o.limit) s += ` LIMIT ${Number(o.limit)}`;
+        if (o.skip) s += ` OFFSET ${Number(o.skip)}`;
+        const r = await query(s, values);
+        return r.rows;
+      });
+    },
+
+    /** 显式取数组（部分旧代码直接 await find，chain 的 then 已兼容） */
+    async findMany(filter = {}) {
       const { sql, values } = buildWhere(filter);
       const res = await query(`SELECT * FROM "${table}" WHERE ${sql}`, values);
       return materialize(res.rows);
     },
 
-    /** 链式 find，支持 .lean()/.sort()/.limit() */
-    findChain(filter = {}, o = {}) {
-      const { sql, values } = buildWhere(filter);
-      let q = `SELECT * FROM "${table}" WHERE ${sql}`;
-      q += buildOrderBy(o.sort);
-      if (o.limit) q += ` LIMIT ${Number(o.limit)}`;
-      if (o.skip) q += ` OFFSET ${Number(o.skip)}`;
-      return chain(query(q, values).then((r) => r.rows));
-    },
-
     findOne(filter = {}) {
       const { sql, values } = buildWhere(filter);
-      return chain(query(`SELECT * FROM "${table}" WHERE ${sql} LIMIT 1`, values).then((r) => r.rows[0] || null));
+      return lazy(async (o) => {
+        let s = `SELECT * FROM "${table}" WHERE ${sql}`;
+        s += buildOrderBy(o.sort);
+        s += ' LIMIT 1';
+        const r = await query(s, values);
+        return r.rows[0] || null;
+      });
     },
 
     findById(id) {
       return model.findOne({ _id: id });
+    },
+
+    async findByIdAndUpdate(id, update = {}, o = {}) {
+      return model.findOneAndUpdate({ _id: id }, update, o);
+    },
+
+    async findOneAndDelete(filter = {}) {
+      const { sql, values } = buildWhere(filter);
+      const res = await query(
+        `DELETE FROM "${table}" WHERE ctid = (SELECT ctid FROM "${table}" WHERE ${sql} LIMIT 1) RETURNING *`,
+        values,
+      );
+      return materialize(res.rows[0] || null);
+    },
+
+    async findByIdAndDelete(id) {
+      return model.findOneAndDelete({ _id: id });
     },
 
     async countDocuments(filter = {}) {

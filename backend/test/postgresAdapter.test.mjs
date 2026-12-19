@@ -73,4 +73,51 @@ describe('postgres adapter', { skip: skip ? '未配置 PG_URL' : false }, () => 
   it('唯一约束生效', async () => {
     await assert.rejects(() => PgUser.create({ username: 't1' }), /duplicate|unique/i);
   });
+
+  it('链式 sort/limit 生效', async () => {
+    const sorted = await PgUser.find({}).sort({ username: -1 }).lean();
+    assert.ok(sorted[0].username >= sorted[sorted.length - 1].username);
+    const limited = await PgUser.find({}).sort({ username: 1 }).limit(1).lean();
+    assert.equal(limited.length, 1);
+  });
+
+  it('select 包含/排除模式', async () => {
+    await PgUser.create({ username: 'sel1', nickname: 'N', passwordHash: 'H' });
+    const inc = await PgUser.findOne({ username: 'sel1' }).select('username').lean();
+    assert.equal(inc.username, 'sel1');
+    assert.equal(inc.nickname, undefined);
+    const exc = await PgUser.findOne({ username: 'sel1' }).select('-nickname').lean();
+    assert.equal(exc.username, 'sel1');
+    assert.equal(exc.nickname, undefined);
+  });
+
+  it('findOne().sort() 能取到最新一条', async () => {
+    const PgScrapeJob = (await import('../src/db/postgres/models.mjs')).PgScrapeJob;
+    await PgScrapeJob.create({ userId: 'u', hotelId: 'h9', providerId: 'ctrip', status: 'queued', createdAt: new Date('2026-01-01') });
+    await PgScrapeJob.create({ userId: 'u', hotelId: 'h9', providerId: 'ctrip', status: 'success', createdAt: new Date('2026-06-01') });
+    const latest = await PgScrapeJob.findOne({ hotelId: 'h9' }).sort({ createdAt: -1 }).lean();
+    assert.equal(latest.status, 'success');
+  });
+
+  it('JSONB 嵌套路径查询（等值/$exists/数值比较）', async () => {
+    await PgScrapeRecord.create({
+      userId: 'u', hotelId: 'nested1', providerId: 'ctrip', providerHotelId: '1',
+      date: '2026-12-19',
+      pointAdvice: { summary: '建议涨价', confidence: 0.85 },
+    });
+    assert.equal((await PgScrapeRecord.find({ 'pointAdvice.summary': '建议涨价' })).length, 1);
+    assert.equal((await PgScrapeRecord.find({ 'pointAdvice.confidence': { $exists: true } })).length, 1);
+    assert.equal((await PgScrapeRecord.find({ 'pointAdvice.confidence': { $gte: 0.8 } })).length, 1);
+    assert.equal((await PgScrapeRecord.find({ 'pointAdvice.confidence': { $lt: 0.5 } })).length, 0);
+  });
+
+  it('findByIdAndUpdate / findOneAndDelete', async () => {
+    const PgScrapeJob = (await import('../src/db/postgres/models.mjs')).PgScrapeJob;
+    const j = await PgScrapeJob.create({ userId: 'u', hotelId: 'hj', providerId: 'ctrip', status: 'queued' });
+    const upd = await PgScrapeJob.findByIdAndUpdate(j._id, { status: 'running' });
+    assert.equal(upd.status, 'running');
+    const del = await PgScrapeJob.findOneAndDelete({ _id: j._id });
+    assert.equal(del._id, j._id);
+    assert.equal(await PgScrapeJob.countDocuments({ _id: j._id }), 0);
+  });
 });
