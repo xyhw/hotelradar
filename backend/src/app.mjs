@@ -54,8 +54,21 @@ const corsOptions = allowedOrigins === '*'
   ? { origin: '*' } // 通配符模式下不启用 credentials，避免浏览器拦截
   : { origin: allowedOrigins, credentials: true };
 
-// 中间件
-app.use(helmet());
+// 安全头。
+// 注意：helmet 默认发 Strict-Transport-Security 且在 CSP 里加 upgrade-insecure-requests，
+// 这两项只适用于 HTTPS 环境。当前部署是「固定 IP + 明文 HTTP」，
+// 浏览器收到后会强制把 http 资源升级成 https → ERR_SSL_PROTOCOL_ERROR → 白屏。
+// 因此按实际协议决定是否启用这两项（HTTPS 域名上线后可通过 ENABLE_HTTPS_HEADERS=true 打开）。
+const useHttpsHeaders = String(process.env.ENABLE_HTTPS_HEADERS || '').toLowerCase() === 'true';
+app.use(helmet({
+  hsts: useHttpsHeaders,
+  contentSecurityPolicy: {
+    useDefaults: true,
+    directives: {
+      ...(useHttpsHeaders ? { upgradeInsecureRequests: [] } : { upgradeInsecureRequests: null }),
+    },
+  },
+}));
 app.use(cors(corsOptions));
 app.use(morgan(process.env.NODE_ENV === 'production' ? 'combined' : 'dev'));
 app.use(express.json({ limit: '1mb' }));
