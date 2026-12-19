@@ -13,7 +13,11 @@ services:
     environment:
       NODE_ENV: production
       PORT: 3000
-      MONGODB_URI: mongodb://mongo:27017/hotelradar
+      # 数据库驱动：postgres（推荐，内存占用更低）| mongo（保留可回滚）
+      DB_DRIVER: ${DB_DRIVER:-postgres}
+      PG_URL: ${PG_URL:-postgres://hotelradar:${PG_PASSWORD:-change-me}@pg:5432/hotelradar}
+      # 仅 DB_DRIVER=mongo 时使用
+      MONGODB_URI: ${MONGODB_URI:-mongodb://mongo:27017/hotelradar}
       JWT_SECRET: ${JWT_SECRET:-change-me-in-prod}
       JWT_EXPIRES: ${JWT_EXPIRES:-30d}
       ENABLE_SCHEDULER: ${ENABLE_SCHEDULER:-true}
@@ -30,7 +34,10 @@ services:
       WX_NOTIFY_URL: ${WX_NOTIFY_URL:-https://example.com/api/orders/notify}
       MOCK_OPENID: ${MOCK_OPENID:-h5-dev-openid}
     depends_on:
-      - mongo
+      pg:
+        condition: service_healthy
+      mongo:
+        condition: service_started
 
   mongo:
     image: mongo:7
@@ -40,7 +47,33 @@ services:
     # 需要本机调试时临时用 docker exec 连接，避免无认证 MongoDB 暴露公网被扫描。
     volumes:
       - mongo_data_min:/data/db
+    # 限制内存，避免与其它业务争抢（服务器仅 1.8GB）
+    command: ["--wiredTigerCacheSizeGB", "0.25"]
+
+  # PostgreSQL：默认驱动。内存占用远低于 MongoDB，适合小内存服务器
+  pg:
+    image: postgres:16-alpine
+    container_name: hotelradar-pg-min
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: hotelradar
+      POSTGRES_PASSWORD: ${PG_PASSWORD:-change-me}
+      POSTGRES_DB: hotelradar
+    volumes:
+      - pg_data_min:/var/lib/postgresql/data
+    # 小内存服务器：限制共享缓冲，避免 OOM
+    command: >
+      postgres
+      -c shared_buffers=128MB
+      -c effective_cache_size=256MB
+      -c max_connections=50
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hotelradar -d hotelradar"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
 volumes:
   mongo_data_min:
   app_data_min:
+  pg_data_min:

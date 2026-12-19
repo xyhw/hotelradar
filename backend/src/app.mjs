@@ -145,14 +145,23 @@ app.use(errorHandler);
 // 启动
 async function start() {
   try {
-    await connectDB();
+    // 数据库驱动切换：DB_DRIVER=postgres + PG_URL 时使用 PostgreSQL，否则 MongoDB
+    const { DB_DRIVER, connectDatabase, ensureSchema } = await import('./db/index.mjs');
+    console.log(`[db] 驱动: ${DB_DRIVER}`);
+    await connectDatabase();
+    if (DB_DRIVER === 'postgres') {
+      // 首次启动自动建表；已存在则跳过（CREATE TABLE IF NOT EXISTS）
+      await ensureSchema();
+    }
 
-    // 启动时把 schema 声明的索引同步到 MongoDB（例如 future7d 去重唯一索引）
-    try {
-      const { syncMongoIndexes } = await import('./config/syncIndexes.mjs');
-      await syncMongoIndexes();
-    } catch (e) {
-      console.error('⚠️ 索引同步失败，继续启动:', e.message);
+    // MongoDB 专属：同步 schema 索引（PG 的索引在 schema.sql 里）
+    if (DB_DRIVER === 'mongo') {
+      try {
+        const { syncMongoIndexes } = await import('./config/syncIndexes.mjs');
+        await syncMongoIndexes();
+      } catch (e) {
+        console.error('⚠️ 索引同步失败，继续启动:', e.message);
+      }
     }
 
     // 回收上次进程异常退出遗留的僵尸采集任务（queued/running），最终一致性清理
