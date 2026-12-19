@@ -33,16 +33,19 @@ services:
       WX_MCH_KEY: ${WX_MCH_KEY:-test}
       WX_NOTIFY_URL: ${WX_NOTIFY_URL:-https://example.com/api/orders/notify}
       MOCK_OPENID: ${MOCK_OPENID:-h5-dev-openid}
+    # 注意：app 只在 DB_DRIVER=mongo 时才需要 mongo。
+    # 这里不声明 depends_on（避免 PG 模式下拉取/启动无用的 mongo），
+    # 由启动时重试保证数据库就绪；反代/编排层可用 healthcheck 做就绪判断。
     depends_on:
       pg:
         condition: service_healthy
-      mongo:
-        condition: service_started
 
   mongo:
     image: mongo:7
     container_name: hotelradar-mongo-min
     restart: unless-stopped
+    # 默认不启动（PG 模式）：仅在 `--profile mongo` 或 DB_DRIVER=mongo 时显式启用
+    profiles: ["mongo"]
     # 不映射到宿主机公网端口：仅 app 容器通过内部网络访问 mongodb://mongo:27017。
     # 需要本机调试时临时用 docker exec 连接，避免无认证 MongoDB 暴露公网被扫描。
     volumes:
