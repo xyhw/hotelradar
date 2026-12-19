@@ -100,7 +100,7 @@
           <van-cell title="我的通知" is-link to="/robot-notice">
             <template #value><span class="menu-hint">私聊/群收告警</span></template>
           </van-cell>
-          <van-cell title="携程账号绑定" is-link to="/ctrip-binding">
+          <van-cell v-if="!desktop" title="携程账号绑定" is-link to="/ctrip-binding">
             <template #value><span class="menu-hint">扫码绑价格采集</span></template>
           </van-cell>
           <van-cell title="积分/套餐" is-link to="/orders" />
@@ -169,8 +169,11 @@ import { getProfile, sendEmailVerification, updateEmail, updatePassword, updateP
 import { getMonitorList } from '../services/hotels'
 import { getAlertSummary } from '../services/alerts'
 import { getPlanDefinitions } from '../services/credits'
+import { isDesktopApp } from '../services/desktop'
 
 const router = useRouter()
+// 桌面版本地采集无需云端扫码绑定，隐藏该入口（手机 H5 仍保留）
+const desktop = isDesktopApp()
 const profile = reactive<any>({})
 const form = reactive({ nickname: '', phone: '' })
 const emailForm = reactive({ email: '' })

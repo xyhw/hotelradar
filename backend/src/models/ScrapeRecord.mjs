@@ -83,6 +83,12 @@ const scrapeRecordSchema = new mongoose.Schema({
   // 记录来源标记（2026-11-07 空建议修复 W1）：competitor-snapshot = 竞对快照落库
   //（此类记录无 pointAdvice，读层遇空建议时回退上一时点有内容的建议）
   snapshotSource: { type: String, default: null },
+  localClient: {
+    idempotencyKey: { type: String, default: '' },
+    clientInstanceId: { type: String, default: '' },
+    clientVersion: { type: String, default: '' },
+    parserVersion: { type: String, default: '' },
+  },
   raw:         { type: mongoose.Schema.Types.Mixed },  // 原始数据备份
   // 供应商真实抓取时间：复用快照时保留源快照时间，页面展示「实际采集时间」
   scrapedAt:   { type: Date, default: Date.now },
@@ -100,5 +106,9 @@ scrapeRecordSchema.index({ scrapedAt: 1 }, { expireAfterSeconds: 365 * 24 * 3600
 scrapeRecordSchema.index({ hotelId: 1, scrapedAt: -1 });
 // 调度器按「用户 + 门店」取最近服务时间推进间隔（2026-11-07）
 scrapeRecordSchema.index({ userId: 1, hotelId: 1, servedAt: -1 });
+scrapeRecordSchema.index({ userId: 1, 'localClient.idempotencyKey': 1 }, {
+  unique: true,
+  partialFilterExpression: { 'localClient.idempotencyKey': { $type: 'string', $gt: '' } },
+});
 
 export default mongoose.model('ScrapeRecord', scrapeRecordSchema);

@@ -14,6 +14,7 @@ describe('admin feature map', () => {
       'scrape',
       'orders',
       'logs',
+      'ai-settings',
       'robots',
       'settings',
     ]);

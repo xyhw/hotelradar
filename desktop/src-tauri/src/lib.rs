@@ -1,0 +1,1024 @@
+use tauri::{Emitter, Manager};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use rusqlite::{params, Connection};
+
+mod crypto;
+mod logging;
+mod single_instance;
+
+struct CollectorState {
+    last_url: Mutex<String>,
+}
+
+// 本地轻量数据库（SQLite）路径
+struct LocalDb {
+    path: std::path::PathBuf,
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+fn build_upload_rooms(rooms: &Option<serde_json::Value>) -> serde_json::Value {
+    let mut out = Vec::new();
+    if let Some(list) = rooms.as_ref().and_then(|value| value.as_array()) {
+        for room in list {
+            let room_type = room.get("roomType").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if room_type.chars().count() < 2 || room_type.chars().count() > 80 { continue; }
+            let prices: Vec<i64> = room
+                .get("rates")
+                .and_then(|v| v.as_array())
+                .map(|rates| rates.iter().filter_map(|r| r.get("price").and_then(|p| p.as_i64())).filter(|p| *p > 0 && *p <= 1_000_000).collect())
+                .unwrap_or_default();
+            if prices.is_empty() { continue; }
+            let price = *prices.iter().min().unwrap();
+            out.push(serde_json::json!({
+                "roomType": room_type,
+                "area": room.get("area").and_then(|v| v.as_str()).unwrap_or("").chars().take(100).collect::<String>(),
+                "bedType": room.get("bedType").and_then(|v| v.as_str()).unwrap_or("").chars().take(100).collect::<String>(),
+                "window": "",
+                "floor": "",
+                "maxRoom": serde_json::Value::Null,
+                "rates": [{ "name": "页面当前价", "price": price, "quota": serde_json::Value::Null }],
+            }));
+        }
+    }
+    if out.is_empty() { serde_json::Value::Null } else { serde_json::Value::Array(out) }
+}
+
+fn new_outbox_id() -> String {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    format!("{}-{}", now_millis(), nanos)
+}
+
+// 云端 API 地址校验。
+// 测试期：允许 http://<固定公网IP>:端口（明文）与 https://；仅排除明显非法输入。
+// 注意：http 明文会暴露 token 与采集数据，正式上线须收敛为仅 HTTPS（见 README/发布清单）。
+fn is_allowed_api_base(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.len() > 300 || trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    trimmed.starts_with("https://") || trimmed.starts_with("http://")
+}
+
+fn open_conn(path: &std::path::Path) -> Result<Connection, String> {
+    let conn = Connection::open(path).map_err(|error| error.to_string())?;
+    conn.busy_timeout(Duration::from_secs(5)).map_err(|error| error.to_string())?;
+    Ok(conn)
+}
+
+fn init_local_db(path: &std::path::Path) -> Result<(), String> {
+    let conn = open_conn(path)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS outbox (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            last_attempt_at INTEGER,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status);
+        CREATE TABLE IF NOT EXISTS http_cache (
+            cache_key TEXT PRIMARY KEY,
+            body TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        );"
+    ).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn save_upload_settings(app: tauri::AppHandle, caller: tauri::WebviewWindow, settings: UploadSettings) -> Result<(), String> {
+    if caller.label() != "main" { return Err("此操作仅允许在 HotelRadar 主窗口执行".to_string()); }
+    let base = settings.api_base.trim_end_matches('/');
+    // [临时放行] 测试期允许 http://<固定公网IP>:端口；正式上线后应改回仅 HTTPS
+    if !is_allowed_api_base(base) {
+        return Err("云端地址必须以 http:// 或 https:// 开头".to_string());
+    }
+    if settings.token.is_empty() { return Err("请先登录 HotelRadar".to_string()); }
+    let user_id = sanitize_user_id(settings.user_id.as_deref().unwrap_or(""))
+        .ok_or_else(|| "缺少有效的用户标识，请重新登录 HotelRadar".to_string())?;
+    let path = app.path().app_local_data_dir().map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+    let mut normalized = settings.clone();
+    normalized.user_id = Some(user_id.clone());
+    // 云端登录 token 属敏感凭证，落盘前加密
+    normalized.token = crypto::encrypt_text(&settings.token)?;
+    // 首次把旧版全局携程目录交给当前用户，避免历史登录态丢失
+    migrate_profile_dir(&path.join("ctrip-browser-profile"), &path.join("ctrip-profile").join(&user_id))?;
+    std::fs::write(path.join("upload-settings.json"), serde_json::to_vec(&normalized).map_err(|error| error.to_string())?).map_err(|error| error.to_string())
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Clone)]
+struct UploadSettings {
+    #[serde(rename = "apiBase")]
+    api_base: String,
+    token: String,
+    // 归属的 HotelRadar 用户；老配置没有该字段时为 None
+    #[serde(rename = "userId", default, skip_serializing_if = "Option::is_none")]
+    user_id: Option<String>,
+}
+
+fn read_upload_settings(app: &tauri::AppHandle) -> Option<UploadSettings> {
+    let path = app.path().app_local_data_dir().ok()?;
+    let raw = std::fs::read_to_string(path.join("upload-settings.json")).ok()?;
+    let mut settings: UploadSettings = serde_json::from_str(&raw).ok()?;
+    // token 存的是密文（历史数据可能是明文，decrypt_text 会自动兼容）
+    settings.token = crypto::decrypt_text(&settings.token).ok()?;
+    // 历史配置是明文 token 时，顺手升级为密文（失败不影响本次使用）
+    if !raw.contains(crypto::ENC_PREFIX) && !settings.token.is_empty() {
+        if let Ok(encrypted) = crypto::encrypt_text(&settings.token) {
+            let mut upgraded = settings.clone();
+            upgraded.token = encrypted;
+            if let Ok(json) = serde_json::to_vec(&upgraded) {
+                let _ = std::fs::write(path.join("upload-settings.json"), json);
+            }
+        }
+    }
+    Some(settings)
+}
+
+// 携程登录态按用户隔离：每个 userId 一个 WebView2 数据目录，互不共用。
+// 目录永不删除，用户换回自己的账号时携程登录态原样还在。
+fn ctrip_profile_root(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let root = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("ctrip-profile");
+    std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    Ok(root)
+}
+
+// userId 会直接作为目录名，必须挡掉路径穿越和非预期字符
+fn sanitize_user_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if !trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn ctrip_profile_dir(app: &tauri::AppHandle, user_id: &str) -> Result<std::path::PathBuf, String> {
+    let dir = ctrip_profile_root(app)?.join(user_id);
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    Ok(dir)
+}
+
+// 一次性迁移的实际逻辑（与 Tauri 解耦，便于测试）：
+// 把旧版全局目录归给指定用户，让既有携程登录态不因改成按用户隔离而丢失。
+fn migrate_profile_dir(legacy: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+    if !legacy.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    // 目标已有内容说明迁移过了或该用户已在用，不再动
+    if std::fs::read_dir(target).map(|mut entries| entries.next().is_some()).unwrap_or(false) {
+        return Ok(());
+    }
+    // 目标可能是空目录（ctrip_profile_dir 建出来的），rename 需要它不存在
+    if target.is_dir() {
+        let _ = std::fs::remove_dir(target);
+    }
+    std::fs::rename(legacy, target).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn desktop_api_request(caller: tauri::WebviewWindow, url: String, method: String, token: String, body: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
+    if caller.label() != "main" { return Err("此操作仅允许在 HotelRadar 主窗口执行".to_string()); }
+    // [临时放行] 测试期允许 http://<固定公网IP>:端口；正式上线后应改回仅 HTTPS
+    if !is_allowed_api_base(&url) {
+        return Err("API 地址必须以 http:// 或 https:// 开头".to_string());
+    }
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().map_err(|error| error.to_string())?;
+    let request = client.request(reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| "请求方法无效")?, url).bearer_auth(token);
+    let request = if let Some(body) = body { request.json(&body) } else { request };
+    let response = request.send().await.map_err(|error| error.to_string())?;
+    let status = response.status();
+    let data: serde_json::Value = response.json().await.map_err(|error| error.to_string())?;
+    if !status.is_success() {
+        let message = data.get("error").and_then(|value| value.as_str()).unwrap_or("请求失败").to_string();
+        // 带上 HTTP 状态码，前端据此识别 401 并自动跳登录
+        return Err(format!("HTTPSTATUS:{}:{}", status.as_u16(), message));
+    }
+    Ok(data)
+}
+
+#[derive(serde::Deserialize)]
+struct CollectionPayload {
+    #[serde(rename = "hotelId")]
+    hotel_id: String,
+    #[serde(rename = "hotelName")]
+    hotel_name: String,
+    #[serde(rename = "detailUrl")]
+    detail_url: String,
+    #[serde(rename = "checkIn")]
+    check_in: String,
+    #[serde(rename = "checkOut")]
+    check_out: String,
+    #[serde(rename = "scrapedAt")]
+    scraped_at: String,
+    #[serde(rename = "roomList")]
+    room_list: serde_json::Value,
+    rooms: Option<serde_json::Value>,
+}
+
+#[tauri::command]
+async fn open_ctrip_browser(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("ctrip-browser") {
+        let _ = window.show();
+        let _ = window.set_focus();
+        let _ = window.eval("try{window.dispatchEvent(new Event('hr-reset-panel'));}catch(e){}");
+        return Ok(());
+    }
+    // 在同步命令里创建 WebView 会让 Windows 的 WebView2 死锁（wry#583），
+    // 必须让出到后台线程再建窗口。
+    tauri::async_runtime::spawn_blocking(move || {
+        open_ctrip_window(&app).map_err(|error| { eprintln!("open ctrip error: {error}"); error.to_string() })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+// 携程 CDN（webresource.c-ctrip.com）在本网络下走 QUIC/HTTP3 + DoH 会长时间挂起，
+// 强制 TCP + 系统 DNS 可显著加快首屏；后台节流关闭避免懒加载的房态接口被降频。
+// 注意：设置 additional_browser_args 会覆盖 wry 默认参数，需自行保留其默认三项。
+const CTRIP_WEBVIEW_ARGS: &str = "--disable-quic --disable-features=DnsOverHttps,UseDnsHttpsSvcbAlpn,Http3,msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding";
+
+fn enqueue_outbox(path: &std::path::Path, kind: &str, body: &serde_json::Value) -> Result<String, String> {
+    let conn = open_conn(path)?;
+    let id = new_outbox_id();
+    // 采集结果含酒店价格等业务数据，落盘前加密（DPAPI，绑定当前 Windows 账户）
+    let payload = crypto::encrypt_text(&body.to_string())?;
+    conn.execute(
+        "INSERT INTO outbox (id, kind, payload, status, attempts, created_at) VALUES (?1, ?2, ?3, 'pending', 0, ?4)",
+        params![id, kind, payload, now_millis()],
+    ).map_err(|error| error.to_string())?;
+    Ok(id)
+}
+
+enum PostOutcome {
+    Synced(String),
+    Permanent(String),
+    Retryable(String),
+}
+
+// 读取 outbox payload：新数据是密文，老数据可能是明文，统一经 decrypt_text 处理
+fn read_outbox_payload(stored: &str) -> Result<serde_json::Value, String> {
+    let plain = crypto::decrypt_text(stored)?;
+    serde_json::from_str(&plain).map_err(|error| format!("payload 解析失败: {error}"))
+}
+
+fn post_collect_item(base: &str, token: &str, body: &serde_json::Value) -> PostOutcome {
+    let client = match reqwest::blocking::Client::builder().timeout(Duration::from_secs(40)).build() {
+        Ok(client) => client,
+        Err(error) => return PostOutcome::Retryable(format!("客户端初始化失败: {error}")),
+    };
+    match client.post(format!("{base}/api/desktop/ctrip/collect")).bearer_auth(token).json(body).send() {
+        Ok(response) => {
+            let status = response.status();
+            let value: serde_json::Value = response.json().unwrap_or_else(|_| serde_json::json!({}));
+            if status.is_success() {
+                let message = if value.get("duplicate") == Some(&serde_json::Value::Bool(true)) {
+                    "已同步，本次为重复采集"
+                } else {
+                    "采集成功，已同步至 HotelRadar"
+                };
+                PostOutcome::Synced(message.to_string())
+            } else {
+                let message = value.get("error").and_then(|v| v.as_str()).unwrap_or("上传失败").to_string();
+                let code = status.as_u16();
+                if code == 400 || code == 404 || code == 422 {
+                    PostOutcome::Permanent(message)
+                } else {
+                    PostOutcome::Retryable(message)
+                }
+            }
+        }
+        Err(error) => PostOutcome::Retryable(format!("网络错误: {error}")),
+    }
+}
+
+#[derive(serde::Serialize, Default)]
+struct SyncSummary {
+    synced: usize,
+    failed: usize,
+    pending: usize,
+    errors: Vec<String>,
+}
+
+const MAX_OUTBOX_ATTEMPTS: i64 = 15;
+
+fn sync_outbox_core(db_path: &std::path::Path, settings: &UploadSettings) -> Result<SyncSummary, String> {
+    let base = settings.api_base.trim_end_matches('/').to_string();
+    let conn = open_conn(db_path)?;
+    let items: Vec<(String, String)> = {
+        let mut stmt = conn.prepare("SELECT id, payload FROM outbox WHERE status = 'pending' AND attempts < ?1 ORDER BY created_at ASC LIMIT 30").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![MAX_OUTBOX_ATTEMPTS], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    let mut summary = SyncSummary::default();
+    for (id, payload) in items {
+        let body: serde_json::Value = match read_outbox_payload(&payload) {
+            Ok(value) => value,
+            Err(error) => {
+                conn.execute("UPDATE outbox SET status='failed', last_error=?1, last_attempt_at=?2 WHERE id=?3", params![error, now_millis(), id]).ok();
+                summary.failed += 1;
+                continue;
+            }
+        };
+        match post_collect_item(&base, &settings.token, &body) {
+            PostOutcome::Synced(_) => {
+                logging::info(&format!("采集同步成功 id={id}"));
+                conn.execute("UPDATE outbox SET status='synced', last_error=NULL, attempts=attempts+1, last_attempt_at=?1 WHERE id=?2", params![now_millis(), id]).ok();
+                summary.synced += 1;
+            }
+            PostOutcome::Permanent(message) => {
+                logging::warn(&format!("采集上传被永久拒绝 id={id}: {message}"));
+                conn.execute("UPDATE outbox SET status='failed', last_error=?1, attempts=attempts+1, last_attempt_at=?2 WHERE id=?3", params![message, now_millis(), id]).ok();
+                summary.failed += 1;
+                summary.errors.push(message);
+            }
+            PostOutcome::Retryable(message) => {
+                logging::warn(&format!("采集上传暂时失败(将重试) id={id}: {message}"));
+                conn.execute("UPDATE outbox SET status='pending', last_error=?1, attempts=attempts+1, last_attempt_at=?2 WHERE id=?3", params![message, now_millis(), id]).ok();
+                summary.pending += 1;
+                summary.errors.push(message);
+            }
+        }
+    }
+    Ok(summary)
+}
+
+fn outbox_item_status(db_path: &std::path::Path, id: &str) -> (String, Option<String>) {
+    if let Ok(conn) = open_conn(db_path) {
+        if let Ok(mut stmt) = conn.prepare("SELECT status, last_error FROM outbox WHERE id = ?1") {
+            if let Ok(mut rows) = stmt.query_map(params![id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))) {
+                if let Some(Ok((status, error))) = rows.next() {
+                    return (status, error);
+                }
+            }
+        }
+    }
+    ("pending".to_string(), None)
+}
+
+#[tauri::command]
+async fn collect_ctrip_current_hotel(
+    app: tauri::AppHandle,
+    caller: tauri::WebviewWindow,
+    payload: CollectionPayload,
+) -> Result<serde_json::Value, String> {
+    if caller.label() != "ctrip-browser" { return Err("请在携程浏览器中采集".to_string()); }
+    let window = app
+        .get_webview_window("ctrip-browser")
+        .ok_or_else(|| "请先打开携程酒店详情页".to_string())?;
+    let current_url = window.url().map_err(|error| error.to_string())?;
+    if current_url.as_str() != payload.detail_url {
+        return Err("酒店页面已变化，请重新打开后采集".to_string());
+    }
+    if payload.hotel_id.is_empty() || payload.hotel_name.is_empty() {
+        return Err("无法识别当前酒店".to_string());
+    }
+    let expected_path = format!("/hotels/{}.html", payload.hotel_id);
+    let legacy_path = format!("/hotel/{}.html", payload.hotel_id);
+    if current_url.host_str() != Some("hotels.ctrip.com")
+        || (current_url.path() != expected_path && current_url.path() != legacy_path)
+    {
+        return Err("请先打开携程酒店详情页".to_string());
+    }
+    let payload_detail: tauri::Url = payload.detail_url.parse().map_err(|_| "酒店地址无效")?;
+    if current_url.scheme() != payload_detail.scheme()
+        || current_url.host_str() != payload_detail.host_str()
+        || current_url.path() != payload_detail.path()
+        || current_url.query() != payload_detail.query()
+    {
+        return Err("酒店页面已变化，请重新打开后采集".to_string());
+    }
+    if payload.room_list.is_null() && payload.rooms.as_ref().and_then(|value| value.as_array()).is_none_or(|rooms| rooms.is_empty()) {
+        logging::warn(&format!("采集中止: 未取得房价数据 hotelId={}", payload.hotel_id));
+        return Err("当前页面未取得可验证的房价数据".to_string());
+    }
+    logging::info(&format!("开始采集 hotelId={} hotelName={}", payload.hotel_id, payload.hotel_name));
+    if let Some(state) = app.try_state::<CollectorState>() {
+        *state.last_url.lock().map_err(|_| "采集状态不可用")? = current_url.to_string();
+    }
+    let settings = read_upload_settings(&app).ok_or_else(|| "请先在本地采集中心保存云端地址并登录 HotelRadar".to_string())?;
+    let db = app.state::<LocalDb>();
+    let db_path = db.path.clone();
+    let nonce = now_millis();
+    // 后端仅接受 {roomType, area, bedType, window, floor, maxRoom:null, rates:[{name:'页面当前价', price>0, quota:null}]}；
+    // 这里按此规范精简本地归一化房型；无有效价格时不发 rooms，改由后端从 roomList 解析（登录态下价格可得）。
+    let upload_rooms = build_upload_rooms(&payload.rooms);
+    let body = serde_json::json!({
+        "idempotencyKey": format!("{}-{}", payload.hotel_id, nonce),
+        "clientInstanceId": "windows-local",
+        "clientVersion": env!("CARGO_PKG_VERSION"),
+        "parserVersion": "ctrip-room-list-v1",
+        "hotelId": payload.hotel_id,
+        "hotelName": payload.hotel_name,
+        "detailUrl": payload.detail_url,
+        "checkIn": payload.check_in,
+        "checkOut": payload.check_out,
+        "scrapedAt": payload.scraped_at,
+        "roomList": payload.room_list,
+        "rooms": upload_rooms,
+    });
+    // 先落本地 SQLite（即使离线也不丢），再尝试同步一次
+    let outbox_id = enqueue_outbox(&db_path, "collect", &body)?;
+    // 同步上传是阻塞 HTTP（最长 40 秒），必须离开 UI 线程，否则主窗口会卡死一分钟
+    let sync_path = db_path.clone();
+    let sync_settings = settings.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || sync_outbox_core(&sync_path, &sync_settings))
+        .await
+        .map_err(|error| error.to_string())?;
+    let (status, last_error) = outbox_item_status(&db_path, &outbox_id);
+    let (status, message) = match status.as_str() {
+        "synced" => ("synced", "采集成功，已同步至 HotelRadar".to_string()),
+        "failed" => ("failed", format!("采集已保存到本地，但云端未接收：{}", last_error.unwrap_or_default())),
+        _ => ("pending", "已保存到本地，正在与云端同步，稍后自动重试".to_string()),
+    };
+    Ok(serde_json::json!({ "status": status, "message": message, "outboxId": outbox_id }))
+}
+
+// 采集面板在向用户展示“采集成功”倒计时结束后调用：回主界面并关闭携程窗口
+#[tauri::command]
+fn finish_ctrip_collection(app: tauri::AppHandle, caller: tauri::WebviewWindow, message: String) -> Result<(), String> {
+    if caller.label() != "ctrip-browser" { return Err("请在携程浏览器中操作".to_string()); }
+    let msg = if message.trim().is_empty() { "采集成功，已同步至 HotelRadar".to_string() } else { message };
+    let _ = app.emit_to("main", "hotelradar-collected", serde_json::json!({ "status": "synced", "message": msg }));
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.unminimize();
+        let _ = main.show();
+        let _ = main.set_focus();
+    }
+    // 采集结束后真正关闭携程窗口，避免半死窗口被复用导致白屏
+    if let Some(win) = app.get_webview_window("ctrip-browser") {
+        let _ = win.close();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn outbox_sync(app: tauri::AppHandle, caller: tauri::WebviewWindow) -> Result<serde_json::Value, String> {
+    if caller.label() != "main" { return Err("此操作仅允许在 HotelRadar 主窗口执行".to_string()); }
+    let settings = read_upload_settings(&app).ok_or_else(|| "请先登录并保存云端地址".to_string())?;
+    let db = app.state::<LocalDb>();
+    let summary = sync_outbox_core(&db.path, &settings)?;
+    Ok(serde_json::to_value(summary).map_err(|error| error.to_string())?)
+}
+
+#[tauri::command]
+fn outbox_stats(app: tauri::AppHandle, caller: tauri::WebviewWindow) -> Result<serde_json::Value, String> {
+    if caller.label() != "main" { return Err("此操作仅允许在 HotelRadar 主窗口执行".to_string()); }
+    let db = app.state::<LocalDb>();
+    let conn = open_conn(&db.path)?;
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap_or(0) };
+    let pending = count("SELECT COUNT(*) FROM outbox WHERE status = 'pending'");
+    let failed = count("SELECT COUNT(*) FROM outbox WHERE status = 'failed'");
+    let synced = count("SELECT COUNT(*) FROM outbox WHERE status = 'synced'");
+    Ok(serde_json::json!({ "pending": pending, "failed": failed, "synced": synced }))
+}
+
+#[tauri::command]
+fn local_store_set(app: tauri::AppHandle, caller: tauri::WebviewWindow, key: String, body: serde_json::Value) -> Result<(), String> {
+    if caller.label() != "main" { return Err("此操作仅允许在 HotelRadar 主窗口执行".to_string()); }
+    if key.len() > 200 { return Err("缓存键过长".to_string()); }
+    let db = app.state::<LocalDb>();
+    let conn = open_conn(&db.path)?;
+    conn.execute(
+        "INSERT INTO http_cache (cache_key, body, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(cache_key) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at",
+        params![key, body.to_string(), now_millis()],
+    ).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn local_store_get(app: tauri::AppHandle, caller: tauri::WebviewWindow, key: String) -> Result<Option<serde_json::Value>, String> {
+    if caller.label() != "main" { return Err("此操作仅允许在 HotelRadar 主窗口执行".to_string()); }
+    let db = app.state::<LocalDb>();
+    let conn = open_conn(&db.path)?;
+    let mut stmt = conn.prepare("SELECT body FROM http_cache WHERE cache_key = ?1").map_err(|error| error.to_string())?;
+    let mut rows = stmt.query(params![key]).map_err(|error| error.to_string())?;
+    if let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        let body: String = row.get(0).map_err(|error| error.to_string())?;
+        let value: serde_json::Value = serde_json::from_str(&body).map_err(|error| error.to_string())?;
+        return Ok(Some(value));
+    }
+    Ok(None)
+}
+
+fn summarize_payload(payload: &serde_json::Value) -> (usize, Option<i64>) {
+    let mut room_count = 0usize;
+    let mut min_price: Option<i64> = None;
+    if let Some(rooms) = payload.get("rooms").and_then(|value| value.as_array()) {
+        room_count = rooms.len();
+        for room in rooms {
+            if let Some(rates) = room.get("rates").and_then(|value| value.as_array()) {
+                for rate in rates {
+                    if let Some(price) = rate.get("price").and_then(|p| p.as_i64()) {
+                        if price > 0 { min_price = Some(min_price.map_or(price, |m| m.min(price))); }
+                    }
+                }
+            }
+        }
+    }
+    if room_count == 0 {
+        let room_list = payload.get("roomList");
+        let data = room_list.and_then(|v| v.get("data")).or(room_list);
+        if let Some(data) = data {
+            if let Some(sale) = data.get("saleRoomMap").and_then(|v| v.as_object()) {
+                room_count = sale.len();
+                for sale_item in sale.values() {
+                    if let Some(price) = sale_item.get("priceInfo").and_then(|p| p.get("price")).and_then(|p| p.as_i64()) {
+                        if price > 0 { min_price = Some(min_price.map_or(price, |m| m.min(price))); }
+                    }
+                }
+            }
+        }
+    }
+    (room_count, min_price)
+}
+
+fn rooms_summary(payload: &serde_json::Value) -> serde_json::Value {
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    let push_room = |out: &mut Vec<serde_json::Value>, room_type: String, area: String, bed: String, rates: &serde_json::Value| {
+        let mut min: Option<i64> = None;
+        let mut count = 0i64;
+        if let Some(list) = rates.as_array() {
+            for rate in list {
+                count += 1;
+                if let Some(price) = rate.get("price").and_then(|p| p.as_i64()) {
+                    if price > 0 { min = Some(min.map_or(price, |m| m.min(price))); }
+                }
+            }
+        }
+        out.push(serde_json::json!({ "roomType": room_type, "area": area, "bedType": bed, "minPrice": min, "rateCount": count }));
+    };
+    if let Some(rooms) = payload.get("rooms").and_then(|v| v.as_array()) {
+        for room in rooms {
+            let room_type = room.get("roomType").and_then(|v| v.as_str()).unwrap_or("未知房型").to_string();
+            let area = room.get("area").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let bed = room.get("bedType").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            push_room(&mut out, room_type, area, bed, room.get("rates").unwrap_or(&serde_json::Value::Null));
+        }
+        return serde_json::Value::Array(out);
+    }
+    let room_list = payload.get("roomList");
+    let data = room_list.and_then(|v| v.get("data")).or(room_list);
+    if let Some(data) = data {
+        let phys_raw = data.get("physicRoomMap");
+        let phys_list: Vec<&serde_json::Value> = match phys_raw {
+            Some(serde_json::Value::Object(map)) => map.values().collect(),
+            Some(serde_json::Value::Array(arr)) => arr.iter().collect(),
+            _ => Vec::new(),
+        };
+        let phys_by_id: std::collections::HashMap<String, &serde_json::Value> = phys_list
+            .iter()
+            .map(|p| (p.get("id").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default(), *p))
+            .collect();
+        if let Some(serde_json::Value::Object(sales)) = data.get("saleRoomMap") {
+            for sale in sales.values() {
+                let phys_id = sale.get("physicalRoomId").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default();
+                let phys = phys_by_id.get(&phys_id).copied();
+                let room_type = phys.and_then(|p| p.get("name")).and_then(|v| v.as_str()).map(|s| s.to_string())
+                    .or_else(|| sale.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                    .unwrap_or_else(|| "未知房型".to_string());
+                let area = phys.and_then(|p| p.get("areaInfo")).and_then(|a| a.get("title")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let bed = phys.and_then(|p| p.get("bedInfo")).and_then(|b| b.get("title")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let price = sale.get("priceInfo").and_then(|p| p.get("price")).and_then(|v| v.as_i64()).unwrap_or(0);
+                let hidden = sale.get("bookingStatusInfo").and_then(|b| b.get("isHidePrice")).and_then(|v| v.as_bool()).unwrap_or(false);
+                let rates = serde_json::json!([{ "price": if hidden { 0 } else { price } }]);
+                push_room(&mut out, room_type, area, bed, &rates);
+            }
+        }
+    }
+    serde_json::Value::Array(out)
+}
+
+#[tauri::command]
+fn local_collections_list(app: tauri::AppHandle, caller: tauri::WebviewWindow, limit: Option<i64>) -> Result<serde_json::Value, String> {
+    if caller.label() != "main" { return Err("此操作仅允许在 HotelRadar 主窗口执行".to_string()); }
+    let db = app.state::<LocalDb>();
+    let conn = open_conn(&db.path)?;
+    let lim = limit.unwrap_or(100).clamp(1, 500);
+    let mut stmt = conn.prepare("SELECT id, status, created_at, payload FROM outbox WHERE kind = 'collect' ORDER BY created_at DESC LIMIT ?1").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(params![lim], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?, row.get::<_, String>(3)?))
+    }).map_err(|e| e.to_string())?;
+    let mut list = Vec::new();
+    for row in rows.filter_map(|r| r.ok()) {
+        let (id, status, created_at, payload_raw) = row;
+        let payload: serde_json::Value = read_outbox_payload(&payload_raw).unwrap_or(serde_json::json!({}));
+        let (room_count, min_price) = summarize_payload(&payload);
+        list.push(serde_json::json!({
+            "id": id,
+            "status": status,
+            "createdAt": created_at,
+            "hotelId": payload.get("hotelId").cloned().unwrap_or(serde_json::Value::Null),
+            "hotelName": payload.get("hotelName").cloned().unwrap_or(serde_json::Value::Null),
+            "checkIn": payload.get("checkIn").cloned().unwrap_or(serde_json::Value::Null),
+            "checkOut": payload.get("checkOut").cloned().unwrap_or(serde_json::Value::Null),
+            "roomCount": room_count,
+            "minPrice": min_price,
+        }));
+    }
+    Ok(serde_json::Value::Array(list))
+}
+
+#[tauri::command]
+fn local_collections_get(app: tauri::AppHandle, caller: tauri::WebviewWindow, id: String) -> Result<serde_json::Value, String> {
+    if caller.label() != "main" { return Err("此操作仅允许在 HotelRadar 主窗口执行".to_string()); }
+    let db = app.state::<LocalDb>();
+    let conn = open_conn(&db.path)?;
+    let mut stmt = conn.prepare("SELECT id, status, created_at, payload FROM outbox WHERE id = ?1").map_err(|e| e.to_string())?;
+    let mut rows = stmt.query(params![id]).map_err(|e| e.to_string())?;
+    if let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let id: String = row.get(0).map_err(|e| e.to_string())?;
+        let status: String = row.get(1).map_err(|e| e.to_string())?;
+        let created_at: i64 = row.get(2).map_err(|e| e.to_string())?;
+        let payload_raw: String = row.get(3).map_err(|e| e.to_string())?;
+        let payload: serde_json::Value = read_outbox_payload(&payload_raw)?;
+        let rooms = rooms_summary(&payload);
+        return Ok(serde_json::json!({ "id": id, "status": status, "createdAt": created_at, "rooms": rooms, "payload": payload }));
+    }
+    Err("未找到该采集记录".to_string())
+}
+
+#[tauri::command]
+fn outbox_clear_synced(app: tauri::AppHandle, caller: tauri::WebviewWindow) -> Result<i64, String> {
+    if caller.label() != "main" { return Err("此操作仅允许在 HotelRadar 主窗口执行".to_string()); }
+    let db = app.state::<LocalDb>();
+    let conn = open_conn(&db.path)?;
+    conn.execute("DELETE FROM outbox WHERE status = 'synced'", []).map_err(|e| e.to_string())?;
+    Ok(conn.changes() as i64)
+}
+
+#[tauri::command]
+fn outbox_retry_failed(app: tauri::AppHandle, caller: tauri::WebviewWindow) -> Result<i64, String> {
+    if caller.label() != "main" { return Err("此操作仅允许在 HotelRadar 主窗口执行".to_string()); }
+    let db = app.state::<LocalDb>();
+    let conn = open_conn(&db.path)?;
+    conn.execute("UPDATE outbox SET status='pending', attempts=0, last_error=NULL WHERE status='failed'", []).map_err(|e| e.to_string())?;
+    let changed = conn.changes() as i64;
+    if let Some(settings) = read_upload_settings(&app) {
+        let _ = sync_outbox_core(&db.path, &settings);
+    }
+    Ok(changed)
+}
+
+// 只接管酒店详情页的新窗口请求：/hotels/{id}.html、/hotel/{id}.html（含 m. 站点与 trip.com 国际站）。
+// 支付、地图、客服等弹窗不在白名单内，直接丢弃。
+fn ctrip_detail_target(url: &tauri::Url) -> Option<tauri::Url> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    let is_ctrip = host == "ctrip.com" || host.ends_with(".ctrip.com");
+    let is_trip = host == "trip.com" || host.ends_with(".trip.com");
+    if !is_ctrip && !is_trip {
+        return None;
+    }
+    let path = url.path();
+    let name = path.rsplit('/').next().unwrap_or("");
+    let id = name.strip_suffix(".html")?;
+    let is_detail = path.contains("/hotels/") || path.contains("/hotel/");
+    if !is_detail || id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(url.clone())
+}
+
+fn spawn_outbox_sync_loop(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        loop {
+            if let Some(settings) = read_upload_settings(&app) {
+                if let Some(db) = app.try_state::<LocalDb>() {
+                    let _ = sync_outbox_core(&db.path, &settings);
+                }
+            }
+            std::thread::sleep(Duration::from_secs(20));
+        }
+    });
+}
+
+fn open_ctrip_window(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    // 打开携程首页而不是 /user/login：登录页无论是否已登录都会显示登录表单，
+    // 会让用户误以为掉登录态。首页能正确反映真实登录状态（显示“尊敬的会员”）。
+    let url = "https://hotels.ctrip.com/".parse()?;
+    // 携程登录态跟随软件用户：没有 userId 就不给开，避免串用别人的携程身份
+    let settings = read_upload_settings(app).ok_or("请先在本地携程采集中登录 HotelRadar")?;
+    let user_id = settings
+        .user_id
+        .as_deref()
+        .and_then(sanitize_user_id)
+        .ok_or("登录信息缺少用户标识，请重新登录 HotelRadar")?;
+    let profile_dir = ctrip_profile_dir(app, &user_id)?;
+    let app_handle = app.clone();
+    logging::info(&format!("打开携程窗口, userId={user_id}, profile={}", profile_dir.display()));
+
+    // 关闭按钮 → 隐藏窗口（不销毁 WebView2，避免重建撞用户目录锁卡死）
+    let _window = tauri::WebviewWindowBuilder::new(app, "ctrip-browser", tauri::WebviewUrl::External(url))
+        .title("携程浏览器")
+        .inner_size(1180.0, 820.0)
+        .data_directory(profile_dir)
+        .visible(true)
+        .additional_browser_args(CTRIP_WEBVIEW_ARGS)
+        .initialization_script(include_str!("../ctrip-collector.js"))
+        .on_page_load(|window, payload| {
+            let is_login = payload.url().host_str() == Some("passport.ctrip.com")
+                && payload.url().path() == "/user/login";
+            let title = match payload.event() {
+                tauri::webview::PageLoadEvent::Started => {
+                    if is_login { "携程登录" } else { "携程浏览器 · 正在打开…" }
+                }
+                tauri::webview::PageLoadEvent::Finished => {
+                    if is_login { "携程登录" } else { "携程浏览器" }
+                }
+            };
+            let _ = window.set_title(title);
+        })
+        .on_new_window(move |url, _features| {
+            // 这个回调在导航过程中同步触发，在里面直接 navigate() 属于重入，
+            // Windows 上会让 WebView2 挂住（表现为搜索要等接近一分钟），所以延后到下一轮再导航。
+            // 只接管酒店详情页（携程搜索就是通过 window.open 打开详情页），其余新窗口一律丢弃。
+            if let Some(target) = ctrip_detail_target(&url) {
+                let app_handle = app_handle.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if let Some(window) = app_handle.get_webview_window("ctrip-browser") {
+                        let _ = window.navigate(target);
+                    }
+                });
+            }
+            tauri::webview::NewWindowResponse::Deny
+        })
+        .build()?;
+    let _ = _window.set_focus();
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    // 单实例：多开会导致 SQLite 与携程 WebView2 profile 并发冲突，必须先拦住
+    if !single_instance::acquire() {
+        return;
+    }
+    tauri::Builder::default()
+        .manage(CollectorState { last_url: Mutex::new(String::new()) })
+        .setup(|app| {
+            // 日志尽早初始化，保证 panic hook 在后续所有逻辑之前就位
+            let data_dir = app.path().app_local_data_dir()?;
+            logging::init(data_dir.join("logs"));
+            let db_path = app.path().app_local_data_dir()?.join("hotelradar-local.db");
+            init_local_db(&db_path)?;
+            app.manage(LocalDb { path: db_path });
+            logging::info(&format!("HotelRadar 启动, version={}", env!("CARGO_PKG_VERSION")));
+            spawn_outbox_sync_loop(app.handle().clone());
+            Ok(())
+        })
+        // 携程窗口点 ✕ 不再拦截：真正关闭并销毁 WebView2。
+        // 之前改成“只隐藏”是为了秒开，但窗口一旦在半死状态下被复用就会白屏，
+        // 且关闭请求被吞掉会让人以为“关不掉”。重建成本只有几秒，可靠性优先。
+        .invoke_handler(tauri::generate_handler![
+            open_ctrip_browser,
+            collect_ctrip_current_hotel,
+            save_upload_settings,
+            desktop_api_request,
+            outbox_sync,
+            outbox_stats,
+            local_store_set,
+            local_store_get,
+            local_collections_list,
+            local_collections_get,
+            outbox_clear_synced,
+            outbox_retry_failed,
+            finish_ctrip_collection
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{enqueue_outbox, init_local_db, is_allowed_api_base, migrate_profile_dir, open_conn, read_outbox_payload, sanitize_user_id};
+    use rusqlite::params;
+    use std::path::{Path, PathBuf};
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hr-test-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn accepts_normal_user_ids() {
+        assert_eq!(sanitize_user_id("local-test-user"), Some("local-test-user".to_string()));
+        assert_eq!(sanitize_user_id("abc_123"), Some("abc_123".to_string()));
+        assert_eq!(sanitize_user_id("  507f1f77bcf86cd799439011  "), Some("507f1f77bcf86cd799439011".to_string()));
+    }
+
+    #[test]
+    fn rejects_path_traversal_and_unsafe_ids() {
+        for bad in ["", "   ", "../etc", "..", "a/b", "a\\b", "a.b", "a b", "用户", "a-b;rm"] {
+            assert_eq!(sanitize_user_id(bad), None, "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_overlong_ids() {
+        let long = "a".repeat(65);
+        assert_eq!(sanitize_user_id(&long), None);
+        let ok = "a".repeat(64);
+        assert_eq!(sanitize_user_id(&ok), Some(ok));
+    }
+
+    #[test]
+    fn migrates_legacy_profile_into_user_dir() {
+        let root = temp_root("mig");
+        let legacy = root.join("ctrip-browser-profile");
+        std::fs::create_dir_all(legacy.join("EBWebView")).unwrap();
+        std::fs::write(legacy.join("EBWebView").join("marker"), b"cookies").unwrap();
+        let target = root.join("ctrip-profile").join("local-test-user");
+
+        migrate_profile_dir(&legacy, &target).unwrap();
+
+        assert!(target.join("EBWebView").join("marker").exists());
+        assert!(!legacy.exists(), "legacy dir should be moved away");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn migration_skips_when_target_already_has_data() {
+        let root = temp_root("keep");
+        let legacy = root.join("ctrip-browser-profile");
+        std::fs::create_dir_all(legacy.join("EBWebView")).unwrap();
+        std::fs::write(legacy.join("EBWebView").join("old"), b"old").unwrap();
+        let target = root.join("ctrip-profile").join("u1");
+        std::fs::create_dir_all(target.join("EBWebView")).unwrap();
+        std::fs::write(target.join("EBWebView").join("new"), b"new").unwrap();
+
+        migrate_profile_dir(&legacy, &target).unwrap();
+
+        // 目标已有数据时不能覆盖，旧目录也应原样保留
+        assert!(target.join("EBWebView").join("new").exists());
+        assert!(!target.join("EBWebView").join("old").exists());
+        assert!(legacy.join("EBWebView").join("old").exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn migration_is_noop_without_legacy_dir() {
+        let root = temp_root("none");
+        let legacy = root.join("ctrip-browser-profile");
+        let target = root.join("ctrip-profile").join("u1");
+        migrate_profile_dir(&legacy, &target).unwrap();
+        assert!(!target.exists(), "should not create target when nothing to migrate");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn separate_users_get_separate_profile_dirs() {
+        let root = temp_root("users");
+        let a = root.join("ctrip-profile").join("user-a");
+        let b = root.join("ctrip-profile").join("user-b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("cookies"), b"user-a").unwrap();
+
+        // 另一用户目录读不到别人的数据
+        assert!(Path::new(&a.join("cookies")).exists());
+        assert!(!Path::new(&b.join("cookies")).exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    // 模拟完整的保存设置流程：校验 userId -> 迁移旧目录 -> 写配置
+    fn save_flow(data_dir: &Path, raw_user_id: &str) -> Result<(), String> {
+        let user_id = sanitize_user_id(raw_user_id).ok_or("bad user id")?;
+        std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+        migrate_profile_dir(
+            &data_dir.join("ctrip-browser-profile"),
+            &data_dir.join("ctrip-profile").join(&user_id),
+        )?;
+        let settings = serde_json::json!({
+            "apiBase": "http://127.0.0.1:3000",
+            "token": "t",
+            "userId": user_id,
+        });
+        std::fs::write(data_dir.join("upload-settings.json"), settings.to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn save_flow_migrates_and_binds_user() {
+        let root = temp_root("flow");
+        let legacy = root.join("ctrip-browser-profile");
+        std::fs::create_dir_all(legacy.join("EBWebView")).unwrap();
+        std::fs::write(legacy.join("EBWebView").join("Cookies"), b"cticket=old").unwrap();
+
+        save_flow(&root, "local-test-user").unwrap();
+
+        // 配置里带上了 userId
+        let saved = std::fs::read_to_string(root.join("upload-settings.json")).unwrap();
+        assert!(saved.contains("\"userId\":\"local-test-user\""), "got {saved}");
+        // 旧携程登录态迁到了该用户名下
+        assert!(root
+            .join("ctrip-profile")
+            .join("local-test-user")
+            .join("EBWebView")
+            .join("Cookies")
+            .exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn save_flow_rejects_unsafe_user_id() {
+        let root = temp_root("bad");
+        assert!(save_flow(&root, "../escape").is_err());
+        assert!(save_flow(&root, "").is_err());
+        assert!(!root.join("upload-settings.json").exists(), "must not write on rejection");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn switching_users_keeps_previous_profile() {
+        let root = temp_root("switch");
+        std::fs::create_dir_all(root.join("ctrip-browser-profile").join("EBWebView")).unwrap();
+        std::fs::write(root.join("ctrip-browser-profile").join("EBWebView").join("Cookies"), b"a").unwrap();
+
+        // 第一个用户：接收旧目录
+        save_flow(&root, "user-a").unwrap();
+        assert!(root.join("ctrip-profile").join("user-a").join("EBWebView").join("Cookies").exists());
+
+        // 切换到另一个用户：不能拿到 a 的携程态
+        save_flow(&root, "user-b").unwrap();
+        assert!(!root.join("ctrip-profile").join("user-b").join("EBWebView").exists());
+        // 但 a 的数据必须原样保留（登出不清理）
+        assert!(root.join("ctrip-profile").join("user-a").join("EBWebView").join("Cookies").exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn outbox_payload_is_encrypted_at_rest() {
+        let root = temp_root("outbox-enc");
+        let db_path = root.join("test.db");
+        init_local_db(&db_path).unwrap();
+        let body = serde_json::json!({
+            "hotelId": "88524337",
+            "hotelName": "维也纳国际酒店",
+            "rooms": [{ "roomType": "大床房", "rates": [{ "price": 199 }] }]
+        });
+
+        let id = enqueue_outbox(&db_path, "collect", &body).unwrap();
+
+        // 直接读磁盘原始字符串，必须是密文，且不包含明文业务字段
+        let conn = open_conn(&db_path).unwrap();
+        let stored: String = conn
+            .query_row("SELECT payload FROM outbox WHERE id = ?1", params![id], |row| row.get(0))
+            .unwrap();
+        assert!(stored.starts_with("enc1:"), "落盘应为密文, 实际: {}", &stored[..stored.len().min(20)]);
+        assert!(!stored.contains("维也纳国际酒店"), "明文酒店名不应出现在磁盘");
+        assert!(!stored.contains("88524337"), "明文酒店ID不应出现在磁盘");
+
+        // 经读取函数应能还原出原始结构
+        let back = read_outbox_payload(&stored).unwrap();
+        assert_eq!(back.get("hotelId").and_then(|v| v.as_str()), Some("88524337"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn legacy_plaintext_payload_still_readable() {
+        // 升级前写入的明文 payload 必须仍能解析（向后兼容）
+        let legacy = r#"{"hotelId":"123","hotelName":"老数据","rooms":[]}"#;
+        let parsed = read_outbox_payload(legacy).unwrap();
+        assert_eq!(parsed.get("hotelId").and_then(|v| v.as_str()), Some("123"));
+    }
+
+    #[test]
+    fn api_base_allows_http_ip_https_and_rejects_junk() {
+        // 测试期：http 固定 IP 与 https 都应放行
+        assert!(is_allowed_api_base("http://203.0.113.10:3000"));
+        assert!(is_allowed_api_base("https://api.example.com"));
+        assert!(is_allowed_api_base("http://127.0.0.1:3000"));
+        // 非法输入应拒绝
+        assert!(!is_allowed_api_base("ftp://x"));
+        assert!(!is_allowed_api_base("203.0.113.10:3000"));
+        assert!(!is_allowed_api_base("http://a b.com"));
+        assert!(!is_allowed_api_base(""));
+    }
+}

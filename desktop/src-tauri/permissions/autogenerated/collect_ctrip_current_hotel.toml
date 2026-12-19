@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-collect-ctrip-current-hotel"
+description = "Enables the collect_ctrip_current_hotel command without any pre-configured scope."
+commands.allow = ["collect_ctrip_current_hotel"]
+
+[[permission]]
+identifier = "deny-collect-ctrip-current-hotel"
+description = "Denies the collect_ctrip_current_hotel command without any pre-configured scope."
+commands.deny = ["collect_ctrip_current_hotel"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-api-request"
+description = "Enables the desktop_api_request command without any pre-configured scope."
+commands.allow = ["desktop_api_request"]
+
+[[permission]]
+identifier = "deny-desktop-api-request"
+description = "Denies the desktop_api_request command without any pre-configured scope."
+commands.deny = ["desktop_api_request"]

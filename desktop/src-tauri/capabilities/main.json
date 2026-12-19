@@ -1,0 +1,24 @@
+{
+    "$schema":  "../gen/schemas/desktop-schema.json",
+    "identifier":  "main-capability",
+    "description":  "Permissions for the main HotelRadar window",
+    "windows":  [
+                    "main"
+                ],
+    "permissions":  [
+                        "core:default",
+                        "allow-desktop-api-request",
+                        "allow-open-ctrip-browser",
+                        "allow-save-upload-settings",
+                        "allow-collect-ctrip-current-hotel",
+                        "allow-local-store-set",
+                        "allow-local-store-get",
+                        "allow-outbox-sync",
+                        "allow-outbox-stats",
+                        "allow-local-collections-list",
+                        "allow-local-collections-get",
+                        "allow-outbox-clear-synced",
+                        "allow-outbox-retry-failed",
+                        "allow-finish-ctrip-collection"
+                    ]
+}

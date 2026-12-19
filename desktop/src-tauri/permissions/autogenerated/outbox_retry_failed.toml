@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-outbox-retry-failed"
+description = "Enables the outbox_retry_failed command without any pre-configured scope."
+commands.allow = ["outbox_retry_failed"]
+
+[[permission]]
+identifier = "deny-outbox-retry-failed"
+description = "Denies the outbox_retry_failed command without any pre-configured scope."
+commands.deny = ["outbox_retry_failed"]

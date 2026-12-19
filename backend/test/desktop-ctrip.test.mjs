@@ -1,0 +1,86 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import test from 'node:test';
+import { createDesktopCtripRouter } from '../src/routes/desktopCtrip.mjs';
+
+async function withServer(router, callback) {
+  const { default: express } = await import('express');
+  const app = express();
+  app.use(express.json());
+  app.use('/api/desktop/ctrip', router);
+  const server = createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try { await callback(base); } finally { await new Promise((resolve) => server.close(resolve)); }
+}
+
+const roomList = { data: { saleRoomMap: { sale: { physicalRoomId: 'r1', bookingStatusInfo: { remainRoomQuantity: 3 }, priceInfo: { price: 399 } } }, physicRoomMap: { r1: { id: 'r1', name: '大床房' } } } };
+const payload = { idempotencyKey: 'test-key-1234567890', clientInstanceId: 'windows-test', clientVersion: '0.1.0', parserVersion: 'v1', hotelId: '123', hotelName: '测试酒店', detailUrl: 'https://hotels.ctrip.com/hotels/123.html', checkIn: '2026-12-15', checkOut: '2026-12-16', scrapedAt: '2026-12-13T08:00:00.000Z', roomList };
+
+function deps(overrides = {}) {
+  return {
+    authenticate: (req, _res, next) => { req.user = { _id: 'user1' }; next(); },
+    monitorModel: { findOne: () => ({ lean: async () => ({ hotelId: 'ctrip:123', providerHotelId: '123', name: '测试酒店' }) }) },
+    recordModel: { findOne: () => ({ lean: async () => null }) },
+    persist: async ({ payload: value }) => ({ _id: 'record1', rooms: [{ name: '大床房' }], minPrice: 399, checkIn: value.checkIn }),
+    ...overrides,
+  };
+}
+
+test('accepts local room response and persists normalized snapshot', async () => {
+  await withServer(createDesktopCtripRouter({ deps: deps() }), async (base) => {
+    const response = await fetch(`${base}/api/desktop/ctrip/collect`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
+    assert.equal(response.status, 201);
+    const body = await response.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.summary.minPrice, 399);
+  });
+});
+
+test('rejects a hotel that does not belong to the current user', async () => {
+  const injected = deps({ monitorModel: { findOne: () => ({ lean: async () => null }) } });
+  await withServer(createDesktopCtripRouter({ deps: injected }), async (base) => {
+    const response = await fetch(`${base}/api/desktop/ctrip/collect`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
+    assert.equal(response.status, 409);
+    assert.equal((await response.json()).code, 'HOTEL_NOT_MONITORED');
+  });
+});
+
+test('deduplicates repeated local submissions', async () => {
+  const injected = deps({ recordModel: { findOne: () => ({ lean: async () => ({ _id: 'existing', rooms: [], minPrice: 399, checkIn: '2026-12-15' }) }) } });
+  await withServer(createDesktopCtripRouter({ deps: injected }), async (base) => {
+    const response = await fetch(`${base}/api/desktop/ctrip/collect`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).duplicate, true);
+  });
+});
+
+test('rejects missing stay dates and mismatched detail URL', async () => {
+  await withServer(createDesktopCtripRouter({ deps: deps() }), async (base) => {
+    for (const invalid of [
+      { ...payload, checkIn: '' },
+      { ...payload, checkOut: payload.checkIn },
+      { ...payload, detailUrl: 'https://hotels.ctrip.com/hotel/456.html' },
+    ]) {
+      const response = await fetch(`${base}/api/desktop/ctrip/collect`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(invalid) });
+      assert.equal(response.status, 400);
+    }
+  });
+});
+
+test('accepts constrained visible room prices without an API response', async () => {
+  const visibleRooms = [{ roomType: '高级景观大床房', area: '', bedType: '', window: '', floor: '', maxRoom: null,
+    rates: [{ name: '页面当前价', price: 202, quota: null }] }];
+  let persisted = null;
+  const injected = deps({ persist: async (args) => {
+    persisted = args.payload;
+    return { _id: 'visible-record', rooms: visibleRooms, minPrice: 202, checkIn: args.payload.checkIn };
+  } });
+  await withServer(createDesktopCtripRouter({ deps: injected }), async (base) => {
+    const response = await fetch(`${base}/api/desktop/ctrip/collect`, { method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ...payload, roomList: null, rooms: visibleRooms }) });
+    assert.equal(response.status, 201);
+    assert.equal(persisted.rooms[0].rates[0].price, 202);
+  });
+});

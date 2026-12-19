@@ -5,6 +5,9 @@ import vue from '@vitejs/plugin-vue'
 const workspaceRoot = fileURLToPath(new URL('..', import.meta.url))
 
 export default defineConfig({
+  define: {
+    __HOTELRADAR_DESKTOP__: JSON.stringify(process.env.TAURI_ENV_PLATFORM === 'windows'),
+  },
   plugins: [vue()],
   server: {
     host: '0.0.0.0',

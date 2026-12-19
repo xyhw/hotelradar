@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-outbox-clear-synced"
+description = "Enables the outbox_clear_synced command without any pre-configured scope."
+commands.allow = ["outbox_clear_synced"]
+
+[[permission]]
+identifier = "deny-outbox-clear-synced"
+description = "Denies the outbox_clear_synced command without any pre-configured scope."
+commands.deny = ["outbox_clear_synced"]

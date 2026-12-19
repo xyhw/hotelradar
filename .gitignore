@@ -37,3 +37,9 @@ backend/scripts/_*.mjs
 # 部署快照产物（含 tar.gz 打包与某日构建快照目录，属发布物非源码）
 deploy/*.tar.gz
 deploy/hotelclaw-h5-snapshot-*/
+
+# 本地开发/测试专用：本地测试服务器（含硬编码测试账号与 token），不进入仓库
+backend/src/dev/
+
+# Tauri 自动生成的 schema（cargo/tauri 会重新生成）
+desktop/src-tauri/gen/schemas/

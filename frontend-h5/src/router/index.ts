@@ -1,4 +1,4 @@
-import { createRouter, createWebHistory } from 'vue-router'
+import { createRouter, createWebHashHistory, createWebHistory } from 'vue-router'
 import type { RouteRecordRaw } from 'vue-router'
 import Home from '../pages/Home.vue'
 import Search from '../pages/Search.vue'
@@ -42,16 +42,21 @@ const routes: RouteRecordRaw[] = [
   { path: '/robot-notice', name: 'RobotNotice', component: () => import('../pages/RobotNotice.vue') },
   // T7：我的-携程账号绑定（扫码绑定 + 登录态失效检测）
   { path: '/ctrip-binding', name: 'CtripBinding', component: () => import('../pages/CtripBinding.vue') },
+  { path: '/ctrip-local', name: 'CtripLocal', component: () => import('../pages/CtripLocal.vue') },
   ...getAdminRouteRecords(),
   { path: '/:pathMatch(.*)*', redirect: '/' }
 ]
 
 const router = createRouter({
-  history: createWebHistory(),
+  history: __HOTELRADAR_DESKTOP__ ? createWebHashHistory() : createWebHistory(),
   routes
 })
 
 router.beforeEach(async (to) => {
+  // 桌面端：携程登录走本地采集，云端扫码绑定页重定向到本地采集
+  if (__HOTELRADAR_DESKTOP__ && to.path === '/ctrip-binding') {
+    return { path: '/ctrip-local' }
+  }
   if (
     to.path === '/login' ||
     to.path === '/reset-password' ||

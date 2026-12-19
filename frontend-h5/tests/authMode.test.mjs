@@ -38,8 +38,9 @@ describe('h5 auth mode', () => {
     assert.equal(loginViewSource.includes("route.query.tab === 'register'"), true);
   });
 
-  it('shows offline notice on auth callback page without starting new OAuth flow', () => {
-    assert.equal(authCallbackViewSource.includes('微信登录已下线'), true);
+  it('auth callback page handles feishu magic-login without starting any OAuth redirect', () => {
+    // 回调页现为飞书免密登录落地页；不得再发起任何外部 OAuth 跳转
+    assert.equal(authCallbackViewSource.includes('飞书免密'), true);
     assert.equal(authCallbackViewSource.includes('open.weixin.qq.com'), false);
     assert.equal(authCallbackViewSource.includes('startOAuth'), false);
   });

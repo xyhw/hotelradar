@@ -6,6 +6,7 @@
   "main": "src/app.mjs",
   "scripts": {
     "dev": "node --watch src/app.mjs",
+    "dev:local-test": "cross-env LOCAL_TEST_SERVER=true node src/dev/localTestServer.mjs",
     "start": "node src/app.mjs",
     "test": "node --test"
   },

@@ -1,25 +1,67 @@
 <template>
-  <div class="app-shell">
+  <div class="app-layout" :class="{ 'is-desktop': desktop }">
+    <nav v-if="desktop" class="desktop-nav" aria-label="桌面主导航">
+      <div class="desktop-brand"><div class="brand-symbol">HR</div><div><strong>HotelRadar</strong><span>酒店价格工作台</span></div></div>
+      <router-link v-for="item in navigation" :key="item.path" :to="item.path" class="nav-link">
+        <span class="nav-symbol" aria-hidden="true">{{ item.symbol }}</span><span>{{ item.label }}</span>
+      </router-link>
+      <router-link to="/ctrip-local" class="local-nav">
+        <span class="local-dot" aria-hidden="true" /><strong>本地携程采集</strong><span>浏览携程 · 本机采集</span>
+      </router-link>
+      <div class="desktop-version">Windows 本地工作台</div>
+    </nav>
+    <div class="app-shell">
     <div class="shell-ornament shell-ornament-a" aria-hidden="true" />
     <div class="shell-ornament shell-ornament-b" aria-hidden="true" />
     <router-view />
+    </div>
   </div>
   <van-tabbar v-if="showTabbar" v-model="active" route class="app-tabbar">
     <van-tabbar-item to="/">首页</van-tabbar-item>
     <van-tabbar-item to="/hotel">我的酒店</van-tabbar-item>
     <van-tabbar-item to="/circle">竞争圈</van-tabbar-item>
     <van-tabbar-item to="/decision">决策中心</van-tabbar-item>
+    <van-tabbar-item to="/ctrip-local" class="local-tab">携程采集</van-tabbar-item>
     <van-tabbar-item to="/profile">我的</van-tabbar-item>
   </van-tabbar>
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, ref, onMounted, onUnmounted } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { isDesktopApp } from './services/desktop'
 
 const active = ref(0)
 const route = useRoute()
+const router = useRouter()
+const desktop = isDesktopApp()
+let unlistenCollected: any = null
+
+onMounted(async () => {
+  if (!desktop) return
+  try {
+    const { listen } = await import('@tauri-apps/api/event')
+    unlistenCollected = await listen('hotelradar-collected', (event: any) => {
+      const msg = event?.payload?.message || '采集成功，已同步至 HotelRadar'
+      try { sessionStorage.setItem('hr-collect-notice', msg) } catch {}
+      if (router.currentRoute.value.path !== '/ctrip-local') {
+        router.replace('/ctrip-local')
+      } else {
+        window.dispatchEvent(new CustomEvent('hr-collect-notice', { detail: msg }))
+      }
+    })
+  } catch {}
+})
+onUnmounted(() => { if (unlistenCollected) unlistenCollected() })
+const navigation = [
+  { path: '/', label: '首页', symbol: '⌂' },
+  { path: '/hotel', label: '我的酒店', symbol: '▦' },
+  { path: '/circle', label: '竞争圈', symbol: '◎' },
+  { path: '/decision', label: '决策中心', symbol: '↗' },
+  { path: '/profile', label: '我的', symbol: '●' },
+]
 const showTabbar = computed(() => {
+  if (desktop) return false
   if (route.path === '/login' || route.path === '/reset-password' || route.path === '/verify-email') return false
   return !route.path.startsWith('/admin')
 })
@@ -30,6 +72,24 @@ const showTabbar = computed(() => {
   min-height: 100vh;
   position: relative;
 }
+
+.app-layout.is-desktop { min-height: 100vh; padding-left: 236px; }
+.desktop-nav { position: fixed; z-index: 30; inset: 0 auto 0 0; width: 236px; display: flex; flex-direction: column; gap: 8px; padding: 28px 16px 20px; color: #1e293b; background: #fff; border-right: 1px solid #e5e7eb; box-shadow: 4px 0 24px rgba(15, 23, 42, .06); }
+.desktop-brand { display: flex; gap: 10px; align-items: center; padding: 0 8px 28px; }
+.desktop-brand strong { display: block; font-size: 20px; }
+.desktop-brand span { display: block; margin-top: 4px; color: #64748b; font-size: 12px; }
+.brand-symbol { display: grid; place-items: center; width: 38px; height: 38px; border-radius: 12px; color: #fff; background: #0f5ead; font-size: 13px; font-weight: 800; }
+.nav-link { display: flex; gap: 12px; align-items: center; padding: 13px 14px; border-radius: 10px; color: #475569; font-size: 15px; text-decoration: none; }
+.nav-link:hover { background: #f1f5f9; }
+.nav-link.router-link-active { color: #0f5ead; background: #e8f3ff; font-weight: 700; }
+.nav-symbol { width: 20px; text-align: center; font-size: 20px; }
+.local-nav { display: flex; flex-direction: column; gap: 8px; margin: 18px 0 8px; padding: 18px 16px; color: #fff; background: linear-gradient(135deg, #0f5ead, #1989fa); border-radius: 14px; box-shadow: 0 8px 20px rgba(15, 94, 173, .25); text-decoration: none; }
+.local-nav strong { font-size: 17px; }
+.local-nav span:last-child { color: #dbeafe; font-size: 12px; }
+.local-nav.router-link-active { outline: 3px solid #bfdbfe; outline-offset: 3px; }
+.local-dot { width: 10px; height: 10px; border-radius: 50%; background: #86efac; box-shadow: 0 0 0 5px rgba(134, 239, 172, .18); }
+.desktop-version { margin-top: auto; color: #94a3b8; font-size: 12px; text-align: center; }
+.app-tabbar .local-tab .van-tabbar-item__text { color: #0f5ead; font-weight: 700; }
 
 .shell-ornament {
   position: fixed;

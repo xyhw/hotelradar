@@ -18,6 +18,12 @@ const CONCURRENCY = {
   ctrip: Math.max(1, Number(process.env.SCRAPE_QUEUE_CONCURRENCY_CTRIP || 1)),
 };
 
+// 云端携程采集开关。携程已迁移为桌面端本地采集，云端不再消费 ctrip 队列任务。
+// 通过环境变量 CLOUD_CTRIP_ENABLED=true 可临时回滚（仅限需回滚的运维场景）。
+// 注意：默认关闭只影响 ctrip，锦江/华住队列消费不受影响。
+export const CLOUD_CTRIP_ENABLED =
+  String(process.env.CLOUD_CTRIP_ENABLED || 'false').toLowerCase() === 'true';
+
 // 进程内状态
 let _consumerRunning = false;
 let _consumerTimer = null;
@@ -209,6 +215,10 @@ async function _pollOnce() {
 
   // main/competitor/future7d 全部按 providerId 共用并发池，避免同 provider 过量请求
   for (const providerId of ['jinjiang', 'huazhu', 'ctrip']) {
+    // 云端携程已下线：默认不再消费 ctrip 任务（携程改为桌面端本地采集）
+    if (providerId === 'ctrip' && !CLOUD_CTRIP_ENABLED) {
+      continue;
+    }
     const limit = CONCURRENCY[providerId] || 1;
     const active = _activeSet(providerId);
     // T4：携程全局间隔门——距上次领取不足 2min 则本轮不领（下轮轮询再试），

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-local-collections-list"
+description = "Enables the local_collections_list command without any pre-configured scope."
+commands.allow = ["local_collections_list"]
+
+[[permission]]
+identifier = "deny-local-collections-list"
+description = "Denies the local_collections_list command without any pre-configured scope."
+commands.deny = ["local_collections_list"]

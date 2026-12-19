@@ -1233,6 +1233,39 @@ async function fetchHotelSnapshot(hotel, { manual, checkIn, checkOut, jobIds = [
 
 // v2.0：房型归一化 + 统计公共口径，主采与竞对落库共用，避免两处漂移
 // 同时兼容采集器原始房型（带 rates[]）与已归一化房型（minPrice/stock 平铺）
+export async function persistLocalCtripScrape({ user, hotel, payload }) {
+  const { rooms, minPrice, avgPrice, maxPrice, soldOutRate } = buildRoomsStats(payload.rooms || []);
+  if (!rooms.length) throw new Error('empty_room_list');
+  const checkIn = String(payload.checkIn || '').trim();
+  const checkOut = String(payload.checkOut || '').trim();
+  const date = checkIn || new Date().toISOString().slice(0, 10);
+  const raw = { source: 'desktop_local', rooms: payload.rooms, hotelName: payload.hotelName, checkIn, checkOut };
+  const saved = await ScrapeRecord.create({
+    userId: user._id,
+    hotelId: hotel.hotelId,
+    providerId: 'ctrip',
+    providerHotelId: hotel.providerHotelId,
+    hotelName: hotel.name,
+    date,
+    checkIn,
+    checkOut,
+    minPrice,
+    avgPrice,
+    maxPrice,
+    soldOutRate,
+    rooms,
+    raw,
+    scrapedAt: payload.scrapedAt ? new Date(payload.scrapedAt) : new Date(),
+    servedAt: new Date(),
+    snapshotSource: 'desktop-local',
+    localClient: payload.localClient,
+  });
+  checkAlerts(user._id, hotel.hotelId, saved).catch((error) => {
+    console.error('[desktop-local] 告警检测失败:', error?.message || error);
+  });
+  return saved;
+}
+
 export function buildRoomsStats(rawRooms) {
   const rooms = (rawRooms || []).map((r) => {
     const hasRates = Array.isArray(r.rates) && r.rates.length > 0;

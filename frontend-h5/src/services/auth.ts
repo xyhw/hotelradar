@@ -1,5 +1,5 @@
 import http from './http'
-import { getStoredAuthToken, saveAuthToken, clearAuthToken } from '../../../shared/authToken.mjs'
+import { getStoredAuthToken, saveAuthToken, clearAuthToken, saveUserId } from '../../../shared/authToken.mjs'
 
 export type LoginPayload = {
   username: string
@@ -18,6 +18,11 @@ function saveToken(token?: string) {
   if (token) saveAuthToken(token)
 }
 
+function saveUser(user?: { _id?: string; id?: string }) {
+  const id = user?._id || user?.id
+  if (id) saveUserId(id)
+}
+
 export function logout() {
   clearAuthToken()
 }
@@ -26,6 +31,7 @@ export async function login(payload: LoginPayload) {
   const res = await http.post('/api/auth/login', payload)
   const { token, user } = res.data || {}
   saveToken(token)
+  saveUser(user)
   return user
 }
 
@@ -38,6 +44,7 @@ export async function register(payload: RegisterPayload) {
   const res = await http.post('/api/auth/register', payload)
   const { token, user } = res.data || {}
   saveToken(token)
+  saveUser(user)
   return user
 }
 

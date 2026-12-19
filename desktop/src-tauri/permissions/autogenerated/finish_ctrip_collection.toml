@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-finish-ctrip-collection"
+description = "Enables the finish_ctrip_collection command without any pre-configured scope."
+commands.allow = ["finish_ctrip_collection"]
+
+[[permission]]
+identifier = "deny-finish-ctrip-collection"
+description = "Denies the finish_ctrip_collection command without any pre-configured scope."
+commands.deny = ["finish_ctrip_collection"]

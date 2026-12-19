@@ -15,8 +15,9 @@
 import { ref } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { showToast } from 'vant'
-import { saveAuthToken, getStoredAuthToken } from '../../../shared/authToken.mjs'
+import { saveAuthToken, getStoredAuthToken, saveUserId } from '../../../shared/authToken.mjs'
 import { exchangeMagicLogin } from '../services/auth'
+import http from '../services/http'
 
 const router = useRouter()
 const route = useRoute()
@@ -69,6 +70,11 @@ async function init() {
       // 换取 JWT 并直接进入
       const res = await exchangeMagicLogin(token)
       saveAuthToken(res.token)
+      // 免密登录只返回 token，补取一次用户信息，供携程登录态按用户隔离使用
+      try {
+        const me = await http.get('/api/auth/me')
+        saveUserId(me.data?._id || me.data?.id || '')
+      } catch {}
       showToast('登录成功')
       // 抹去浏览器地址栏的 token 参数
       if (typeof window !== 'undefined' && window.history?.replaceState) {

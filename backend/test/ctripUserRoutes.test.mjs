@@ -129,9 +129,30 @@ describe('user ctrip routes', () => {
   });
 
   describe('POST /bind', () => {
+    it('云端携程已下线：默认返回 410，且不启动服务器浏览器流程', async () => {
+      let flowCalled = false;
+      const fx = await buildApp({
+        deps: {
+          sessionModel: makeFakeSessionModel(),
+          resolvePushTarget: async () => TARGET,
+          cloudCtripEnabled: false,
+          runLoginFlow: async () => { flowCalled = true; return { ok: true }; },
+        },
+      });
+      try {
+        const { status, body } = await api(fx.baseUrl, 'POST', '/bind', { body: {} });
+        assert.equal(status, 410);
+        assert.match(body.error, /已停用|已下线/);
+        assert.equal(flowCalled, false, '停用后不得启动登录流程');
+      } finally {
+        fx.server.close();
+      }
+    });
+
     it('无私聊身份 → 400 引导先去私聊机器人', async () => {
       const fx = await buildApp({
         deps: {
+          cloudCtripEnabled: true,
           sessionModel: makeFakeSessionModel(),
           resolvePushTarget: async () => null,
         },
@@ -148,6 +169,7 @@ describe('user ctrip routes', () => {
     it('全局锁被占（他人在登录/检测）→ 409', async () => {
       const fx = await buildApp({
         deps: {
+          cloudCtripEnabled: true,
           sessionModel: makeFakeSessionModel(),
           resolvePushTarget: async () => TARGET,
           acquireLock: () => null,
@@ -170,6 +192,7 @@ describe('user ctrip routes', () => {
       let resolveFlow = null;
       const fx = await buildApp({
         deps: {
+          cloudCtripEnabled: true,
           sessionModel: makeFakeSessionModel(),
           resolvePushTarget: async () => TARGET,
           acquireLock: lock.acquire,
@@ -221,6 +244,7 @@ describe('user ctrip routes', () => {
       const lock = makeFakeLock();
       const fx = await buildApp({
         deps: {
+          cloudCtripEnabled: true,
           sessionModel: makeFakeSessionModel(),
           resolvePushTarget: async () => TARGET,
           acquireLock: lock.acquire,

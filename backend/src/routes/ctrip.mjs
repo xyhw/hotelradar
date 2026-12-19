@@ -20,6 +20,11 @@ import {
   CTRIP_REBIND_LOGIN_TIMEOUT_MS,
 } from '../services/ctripSessionService.mjs';
 
+// 云端携程采集已下线，携程登录改在桌面端本地完成。
+// 置 CLOUD_CTRIP_ENABLED=true 可临时回滚；默认关闭「服务器浏览器扫码绑定」入口。
+const CLOUD_CTRIP_ENABLED =
+  String(process.env.CLOUD_CTRIP_ENABLED || 'false').toLowerCase() === 'true';
+
 export function createUserCtripRouter({ deps = {} } = {}) {
   const router = Router();
   const sessionModel = deps.sessionModel || CtripSession;
@@ -33,6 +38,8 @@ export function createUserCtripRouter({ deps = {} } = {}) {
   const sendImage = deps.sendImage || sendCtripPrivateImage;
   const closeBrowser = deps.closeBrowser || closeCtripBrowser;
   const now = deps.now || (() => Date.now());
+  // 云端携程开关可被 deps 覆盖（便于测试两条路径），默认读环境变量
+  const cloudCtripEnabled = deps.cloudCtripEnabled !== undefined ? deps.cloudCtripEnabled : CLOUD_CTRIP_ENABLED;
   // 鉴权中间件 DI：生产用真实 authenticate；测试注入桩（只信任当前登录用户，绝不接受替他人操作）
   const auth = deps.authenticate || authenticate;
 
@@ -70,6 +77,13 @@ export function createUserCtripRouter({ deps = {} } = {}) {
   router.post('/bind', auth, async (req, res, next) => {
     let releaseLoginLock = null;
     try {
+      // 云端携程已下线：不再在服务器上启动浏览器扫码。
+      if (!cloudCtripEnabled) {
+        return res.status(410).json({
+          error: '云端携程采集已停用，请使用桌面版在「本地携程采集」中直接登录携程。',
+          code: 'CTRIP_CLOUD_RETIRED',
+        });
+      }
       const me = uid(req);
       if (!me) return res.status(401).json({ error: '未登录' });
 

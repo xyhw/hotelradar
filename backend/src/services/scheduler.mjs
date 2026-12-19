@@ -8,7 +8,7 @@ import { checkScrapeWindowAsync, getScrapeIntervalMinAsync } from '../utils/sche
 import dayjs from 'dayjs';
 import SystemConfig from '../models/SystemConfig.mjs';
 import ScrapeJob from '../models/ScrapeJob.mjs';
-import { enqueueFuture7dJob, isTestHotel } from './scrapeQueue.mjs';
+import { enqueueFuture7dJob, isTestHotel, CLOUD_CTRIP_ENABLED } from './scrapeQueue.mjs';
 import { isBackedOff } from './scrapeBackoff.mjs';
 import CtripSession from '../models/CtripSession.mjs';
 import { isCtripSessionActive } from './ctripSessionService.mjs';
@@ -348,6 +348,9 @@ export async function runScheduledScrapeOnce() {
     const due = prodHotels.filter(h => {
       // P1-d 失败退避门：退避期内不再入队（仅 scheduler 源；manual/monitor_add 不走此判定）
       if (isBackedOff(h, now)) { backedOffCount += 1; return false; }
+      // 云端携程采集已下线（改为桌面端本地采集）：默认不再为携程酒店入队。
+      // 设置 CLOUD_CTRIP_ENABLED=true 可回滚；锦江/华住不受影响。
+      if (isCtripHotelId(h.hotelId) && !CLOUD_CTRIP_ENABLED) return false;
       // P1-e 入队会话门：携程酒店会话非 active → 跳过（暂停语义，重绑后自动恢复）
       if (!ctripScheduleGateOk(h.hotelId, ctripSessionActive)) return false;
       const key = `${user._id}_${h.hotelId}`;
