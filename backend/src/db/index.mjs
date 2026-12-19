@@ -40,5 +40,8 @@ export async function ensureSchema() {
   const dir = path.dirname(fileURLToPath(import.meta.url));
   const sql = fs.readFileSync(path.join(dir, 'postgres', 'schema.sql'), 'utf8');
   await query(sql);
+  // CREATE TABLE IF NOT EXISTS 不会给已存在的表补列，需显式幂等迁移
+  const { migrateAddColumns } = await import('./postgres/migrate.mjs');
+  await migrateAddColumns();
   console.log('✓ PostgreSQL schema 已就绪');
 }

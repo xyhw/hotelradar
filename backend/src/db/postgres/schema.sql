@@ -143,7 +143,8 @@ CREATE TABLE IF NOT EXISTS scrape_records (
   scraped_at        TIMESTAMPTZ,
   served_at         TIMESTAMPTZ,
   local_client      JSONB,
-  created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_record_user_hotel_date ON scrape_records (user_id, hotel_id, date DESC);
 CREATE INDEX IF NOT EXISTS idx_record_hotel_scraped ON scrape_records (hotel_id, scraped_at DESC);
@@ -187,7 +188,8 @@ CREATE TABLE IF NOT EXISTS scrape_jobs (
   queued_at             TIMESTAMPTZ,
   started_at            TIMESTAMPTZ,
   finished_at           TIMESTAMPTZ,
-  created_at            TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_job_claim ON scrape_jobs (status, provider_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_job_user ON scrape_jobs (user_id);
@@ -288,7 +290,8 @@ CREATE TABLE IF NOT EXISTS credit_ledgers (
   paid_balance_after  INTEGER NOT NULL DEFAULT 0,
   bonus_balance_after INTEGER NOT NULL DEFAULT 0,
   meta                JSONB,
-  created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_ledger_user ON credit_ledgers (user_id, created_at DESC);
 
@@ -310,7 +313,8 @@ CREATE TABLE IF NOT EXISTS credit_orders (
   created_by             TEXT NOT NULL DEFAULT 'user',
   operator_id            TEXT,
   note                   TEXT NOT NULL DEFAULT '',
-  created_at             TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_credit_order_user ON credit_orders (user_id, status);
 
@@ -328,7 +332,8 @@ CREATE TABLE IF NOT EXISTS credit_recharge_requests (
   processed_at  TIMESTAMPTZ,
   credited_at   TIMESTAMPTZ,
   meta          JSONB,
-  created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_recharge_user ON credit_recharge_requests (user_id, status);
 
@@ -343,7 +348,8 @@ CREATE TABLE IF NOT EXISTS orders (
   status      TEXT NOT NULL DEFAULT 'pending',
   paid_at     TIMESTAMPTZ,
   expiry      TIMESTAMPTZ,
-  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_order_user ON orders (user_id, status);
 
@@ -361,7 +367,8 @@ CREATE TABLE IF NOT EXISTS aibot_bots (
   status            TEXT NOT NULL DEFAULT 'active',
   last_connected_at TIMESTAMPTZ,
   last_error        TEXT NOT NULL DEFAULT '',
-  created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_bot_user ON aibot_bots (user_id, status);
 
@@ -381,7 +388,8 @@ CREATE TABLE IF NOT EXISTS aibot_identities (
   identity_code_expire_at TIMESTAMPTZ,
   bound_at                TIMESTAMPTZ,
   last_msg_at             TIMESTAMPTZ,
-  created_at              TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_identity_user ON aibot_identities (user_id, platform, status);
 
@@ -401,7 +409,8 @@ CREATE TABLE IF NOT EXISTS aibot_bindings (
   activated_at           TIMESTAMPTZ,
   last_msg_at            TIMESTAMPTZ,
   last_error             TEXT NOT NULL DEFAULT '',
-  created_at             TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_binding_user_hotel ON aibot_bindings (user_id, hotel_id);
 
@@ -415,7 +424,8 @@ CREATE TABLE IF NOT EXISTS feishu_apps (
   status            TEXT NOT NULL DEFAULT 'active',
   last_connected_at TIMESTAMPTZ,
   last_error        TEXT NOT NULL DEFAULT '',
-  created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_feishu_user ON feishu_apps (user_id, status);
 
@@ -445,7 +455,9 @@ CREATE TABLE IF NOT EXISTS ctrip_sessions (
 CREATE TABLE IF NOT EXISTS system_configs (
   _id   TEXT PRIMARY KEY,
   key   TEXT NOT NULL UNIQUE,
-  value JSONB NOT NULL
+  value JSONB NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE IF NOT EXISTS wechat_configs (
@@ -456,7 +468,8 @@ CREATE TABLE IF NOT EXISTS wechat_configs (
   is_sensitive BOOLEAN NOT NULL DEFAULT false,
   "group"      TEXT NOT NULL DEFAULT 'basic',
   sort_order   INTEGER NOT NULL DEFAULT 0,
-  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE IF NOT EXISTS ai_advice_page_caches (
@@ -467,7 +480,8 @@ CREATE TABLE IF NOT EXISTS ai_advice_page_caches (
   hotel_id   TEXT NOT NULL DEFAULT '',
   payload    JSONB NOT NULL,
   expires_at TIMESTAMPTZ NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_aicache_expire ON ai_advice_page_caches (expires_at);
 
@@ -490,7 +504,8 @@ CREATE TABLE IF NOT EXISTS ai_advice_feedbacks (
   cache_key       TEXT NOT NULL DEFAULT '',
   model           TEXT NOT NULL DEFAULT '',
   source          TEXT NOT NULL DEFAULT 'analytics_detail',
-  created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_feedback_user ON ai_advice_feedbacks (user_id, created_at DESC);
 
@@ -502,7 +517,8 @@ CREATE TABLE IF NOT EXISTS range_advice_caches (
   prompt_version TEXT NOT NULL DEFAULT 'v1',
   advice         JSONB NOT NULL,
   expires_at      TIMESTAMPTZ NOT NULL,
-  created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE IF NOT EXISTS range_advice_logs (
@@ -518,7 +534,8 @@ CREATE TABLE IF NOT EXISTS range_advice_logs (
   duration_ms    INTEGER NOT NULL DEFAULT 0,
   reason         TEXT NOT NULL DEFAULT '',
   model          TEXT NOT NULL DEFAULT '',
-  created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_raglog_hotel ON range_advice_logs (hotel_id, created_at DESC);
 
@@ -552,7 +569,8 @@ CREATE TABLE IF NOT EXISTS operation_logs (
   ip          TEXT NOT NULL DEFAULT '',
   result      TEXT NOT NULL DEFAULT 'success',
   message     TEXT NOT NULL DEFAULT '',
-  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_oplog_user ON operation_logs (user_id, created_at DESC);
 
