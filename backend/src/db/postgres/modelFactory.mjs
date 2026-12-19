@@ -26,6 +26,9 @@ export function rowToDoc(row) {
  */
 export function createModel(table, opts = {}) {
   const sensitive = opts.sensitive || [];
+  // 实例方法：Mongo 文档自带这些方法，PG 返回纯对象需一并挂上，
+  // 否则业务代码调用 user.isPlanActive() 会抛 TypeError。
+  const methods = opts.methods || {};
 
   const strip = (doc, extra = []) => {
     if (!doc) return doc;
@@ -46,8 +49,23 @@ export function createModel(table, opts = {}) {
     return copy;
   };
 
+  const withMethods = (doc) => {
+    if (!doc || !Object.keys(methods).length) return doc;
+    for (const [name, fn] of Object.entries(methods)) {
+      // 用 defineProperty 避免被序列化进 JSON 响应
+      Object.defineProperty(doc, name, {
+        value: fn.bind(doc),
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    return doc;
+  };
+
   const materialize = (rows, extra) =>
-    Array.isArray(rows) ? rows.map((r) => strip(rowToDoc(r), extra)) : strip(rowToDoc(rows), extra);
+    Array.isArray(rows)
+      ? rows.map((r) => withMethods(strip(rowToDoc(r), extra)))
+      : withMethods(strip(rowToDoc(rows), extra));
 
   /**
    * 惰性链式查询：.sort/.limit/.skip/.select 先累积，await 时才真正执行 SQL。

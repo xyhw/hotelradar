@@ -5,7 +5,15 @@ import { createModel } from './modelFactory.mjs';
 // 注意：Mongo 的 User schema 未对 passwordHash 设 select:false，
 // 登录流程依赖直接读取该字段，因此这里不能默认剔除（必须与 Mongo 行为一致）。
 // 接口层不应把 user 文档整体回传，由各路由自行挑选字段。
-export const PgUser = createModel('users');
+export const PgUser = createModel('users', {
+  methods: {
+    // 与 Mongo userSchema.methods.isPlanActive 完全一致
+    isPlanActive() {
+      if (this.plan === 'free') return true;
+      return Boolean(this.planExpiry && new Date(this.planExpiry) > new Date());
+    },
+  },
+});
 export const PgUserGroup = createModel('user_groups');
 export const PgHotel = createModel('hotels');
 export const PgMonitorList = createModel('monitor_lists');
@@ -18,10 +26,22 @@ export const PgCreditLedger = createModel('credit_ledgers');
 export const PgCreditOrder = createModel('credit_orders');
 export const PgCreditRechargeRequest = createModel('credit_recharge_requests');
 export const PgOrder = createModel('orders');
-export const PgAibotBot = createModel('aibot_bots', { sensitive: ['bot_secret'] });
-export const PgAibotIdentity = createModel('aibot_identities', { sensitive: ['identity_code_hash'] });
-export const PgAibotBinding = createModel('aibot_bindings', { sensitive: ['webhook_key'] });
-export const PgFeishuApp = createModel('feishu_apps', { sensitive: ['app_secret'] });
+export const PgAibotBot = createModel('aibot_bots', {
+  sensitive: ['bot_secret'],
+  methods: { isUsable() { return this.status === 'active'; } },
+});
+export const PgAibotIdentity = createModel('aibot_identities', {
+  sensitive: ['identity_code_hash'],
+  methods: { isActive() { return this.status === 'active'; } },
+});
+export const PgAibotBinding = createModel('aibot_bindings', {
+  sensitive: ['webhook_key'],
+  methods: { isPushable() { return this.status === 'active' && Boolean(this.chatid); } },
+});
+export const PgFeishuApp = createModel('feishu_apps', {
+  sensitive: ['app_secret'],
+  methods: { isUsable() { return this.status === 'active'; } },
+});
 export const PgCtripSession = createModel('ctrip_sessions');
 export const PgSystemConfig = createModel('system_configs');
 export const PgWechatConfig = createModel('wechat_configs');
