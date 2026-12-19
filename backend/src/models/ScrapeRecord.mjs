@@ -111,4 +111,13 @@ scrapeRecordSchema.index({ userId: 1, 'localClient.idempotencyKey': 1 }, {
   partialFilterExpression: { 'localClient.idempotencyKey': { $type: 'string', $gt: '' } },
 });
 
-export default mongoose.model('ScrapeRecord', scrapeRecordSchema);
+// 始终注册 Mongoose 模型（MongoDB 路径保持完全不变）
+const mongoModel = mongoose.model('ScrapeRecord', scrapeRecordSchema);
+
+// 驱动切换：DB_DRIVER=postgres 且配置 PG_URL 时，默认导出改为 PostgreSQL 实现
+const usePg =
+  String(process.env.DB_DRIVER || 'mongo').toLowerCase() === 'postgres' && !!process.env.PG_URL;
+
+export default usePg
+  ? (await import('../db/postgres/models.mjs')).PgScrapeRecord
+  : mongoModel;

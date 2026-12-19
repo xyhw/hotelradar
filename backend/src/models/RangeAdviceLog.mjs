@@ -20,4 +20,13 @@ rangeAdviceLogSchema.index({ hotelId: 1, scope: 1, createdAt: -1 });
 // 超期无读者；实测 856 条/天，不设 TTL 一年 31 万条。建议内容在 ScrapeRecord，不受影响。
 rangeAdviceLogSchema.index({ createdAt: 1 }, { expireAfterSeconds: 90 * 86400 });
 
-export default mongoose.model('RangeAdviceLog', rangeAdviceLogSchema);
+// 始终注册 Mongoose 模型（MongoDB 路径保持完全不变）
+const mongoModel = mongoose.model('RangeAdviceLog', rangeAdviceLogSchema);
+
+// 驱动切换：DB_DRIVER=postgres 且配置 PG_URL 时，默认导出改为 PostgreSQL 实现
+const usePg =
+  String(process.env.DB_DRIVER || 'mongo').toLowerCase() === 'postgres' && !!process.env.PG_URL;
+
+export default usePg
+  ? (await import('../db/postgres/models.mjs')).PgRangeAdviceLog
+  : mongoModel;

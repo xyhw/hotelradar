@@ -29,4 +29,13 @@ botSchema.methods.isUsable = function () {
   return this.status === 'active';
 };
 
-export default mongoose.model('AibotBot', botSchema);
+// 始终注册 Mongoose 模型（MongoDB 路径保持完全不变）
+const mongoModel = mongoose.model('AibotBot', botSchema);
+
+// 驱动切换：DB_DRIVER=postgres 且配置 PG_URL 时，默认导出改为 PostgreSQL 实现
+const usePg =
+  String(process.env.DB_DRIVER || 'mongo').toLowerCase() === 'postgres' && !!process.env.PG_URL;
+
+export default usePg
+  ? (await import('../db/postgres/models.mjs')).PgAibotBot
+  : mongoModel;

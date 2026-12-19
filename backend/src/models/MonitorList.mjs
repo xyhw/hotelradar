@@ -63,4 +63,14 @@ const monitorListSchema = new mongoose.Schema({
 
 monitorListSchema.index({ userId: 1, hotelId: 1 }, { unique: true });
 
-export default mongoose.model('MonitorList', monitorListSchema);
+// 始终注册 Mongoose 模型（保持 mongoose.models.MonitorList 可用，MongoDB 路径不变）
+const mongoModel = mongoose.model('MonitorList', monitorListSchema);
+
+// 驱动切换：DB_DRIVER=postgres 且配置了 PG_URL 时，默认导出改为 PostgreSQL 实现。
+// 业务代码仍 `import MonitorList from '.../MonitorList.mjs'`，无需改动。
+const usePg =
+  String(process.env.DB_DRIVER || 'mongo').toLowerCase() === 'postgres' && !!process.env.PG_URL;
+
+export default usePg
+  ? (await import('../db/postgres/models.mjs')).PgMonitorList
+  : mongoModel;

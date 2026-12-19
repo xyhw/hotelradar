@@ -30,8 +30,16 @@ geoHotelCacheSchema.index({ providerId: 1, providerHotelId: 1 }, { unique: true 
 geoHotelCacheSchema.index({ location: '2dsphere' });
 geoHotelCacheSchema.index({ lat: 1, lng: 1 });
 
-export default mongoose.model('GeoHotelCache', geoHotelCacheSchema);
+// 始终注册 Mongoose 模型（MongoDB 路径保持完全不变）
+const mongoModel = mongoose.model('GeoHotelCache', geoHotelCacheSchema);
 
+// 驱动切换：DB_DRIVER=postgres 且配置 PG_URL 时，默认导出改为 PostgreSQL 实现
+const usePg =
+  String(process.env.DB_DRIVER || 'mongo').toLowerCase() === 'postgres' && !!process.env.PG_URL;
+
+export default usePg
+  ? (await import('../db/postgres/models.mjs')).PgGeoHotelCache
+  : mongoModel;
 // 确保空间索引就位（字段后加的场景下旧表残留索引，$nearSphere 缺索引会直接报错；
 // 显式同步一次，失败静默——查询层已有 catch 退化）
 mongoose.model('GeoHotelCache').syncIndexes().catch(() => {});
