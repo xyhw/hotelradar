@@ -169,4 +169,34 @@ describe('postgres adapter', { skip: skip ? '未配置 PG_URL' : false }, () => 
       /暂未支持/,
     );
   });
+
+  it('聚合：$sort + $group + $first/$last 尊重排序', async () => {
+    const PgScrapeJob = (await import('../src/db/postgres/models.mjs')).PgScrapeJob;
+    await PgScrapeJob.create({ userId: 'u9', hotelId: 'f1', providerId: 'ctrip', status: 'success', queuedAt: new Date('2026-01-01') });
+    await PgScrapeJob.create({ userId: 'u9', hotelId: 'f1', providerId: 'ctrip', status: 'failed', queuedAt: new Date('2026-06-01') });
+    const rows = await PgScrapeJob.aggregate([
+      { $sort: { queuedAt: 1 } },
+      { $group: { _id: '$userId', firstStatus: { $first: '$status' }, lastStatus: { $last: '$status' } } },
+    ]);
+    const u9 = rows.find((r) => r._id === 'u9');
+    assert.equal(u9.firstStatus, 'success');
+    assert.equal(u9.lastStatus, 'failed');
+  });
+
+  it('聚合：$unwind + 复合 _id（admin/ai 实际用法）', async () => {
+    const PgAiAdviceFeedback = (await import('../src/db/postgres/models.mjs')).PgAiAdviceFeedback;
+    await PgAiAdviceFeedback.create({ userId: 'u9', hotelId: 'h1', feedback: 'like', reasonSignals: ['s1', 's2'] });
+    await PgAiAdviceFeedback.create({ userId: 'u9', hotelId: 'h2', feedback: 'dislike', reasonSignals: ['s1'] });
+    const rows = await PgAiAdviceFeedback.aggregate([
+      { $match: { userId: 'u9' } },
+      { $unwind: '$reasonSignals' },
+      { $group: { _id: { signal: '$reasonSignals', feedback: '$feedback' }, count: { $sum: 1 } } },
+    ]);
+    // 复合 _id 必须是对象
+    assert.equal(typeof rows[0]._id, 'object');
+    const s1Like = rows.find((r) => r._id?.signal === 's1' && r._id?.feedback === 'like');
+    const s1Dislike = rows.find((r) => r._id?.signal === 's1' && r._id?.feedback === 'dislike');
+    assert.equal(s1Like.count, 1);
+    assert.equal(s1Dislike.count, 1);
+  });
 });

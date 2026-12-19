@@ -6,10 +6,21 @@ import { toSnake, buildWhere } from './queryBuilder.mjs';
 const snake = (f) => f.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase());
 const snakePath = (p) => p.replace(/^\$/, '').split('.').map(snake).join('.');
 
+// $unwind 之后，原数组字段的引用需改为展开别名 _unw.elem
+function fieldRef(path, unwindPath) {
+  const raw = path.replace(/^\$/, '');
+  if (unwindPath && (raw === unwindPath || raw.startsWith(unwindPath + '.'))) {
+    const rest = raw.slice(unwindPath.length).replace(/^\./, '');
+    if (!rest) return '_unw.elem';
+    return `_unw.elem#>>'{${rest.split('.').join(',')}}'`;
+  }
+  return `"${snakePath(path)}"`;
+}
+
 /** 把 Mongo 表达式翻译成 SQL 片段 */
 function expr(node, alias) {
   if (typeof node === 'string') {
-    if (node.startsWith('$')) return `"${snakePath(node)}"`;
+    if (node.startsWith('$')) return fieldRef(node, alias?.__unwindPath);
     return `'${node.replace(/'/g, "''")}'`;
   }
   if (typeof node === 'number') return String(node);
@@ -28,8 +39,22 @@ function expr(node, alias) {
     case '$min': return `MIN(${a(arg)})`;
     case '$addToSet': return `jsonb_agg(DISTINCT ${a(arg)})`;
     case '$push': return `jsonb_agg(${a(arg)})`;
-    case '$first': return `(array_agg(${a(arg)}))[1]`;
-    case '$last': return `(array_agg(${a(arg)}))[array_length(array_agg(${a(arg)}), 1)]`;
+    // $first/$last 必须尊重前置 $sort 的顺序：
+    //   first → array_agg(... ORDER BY <sort> ASC)[1]
+    //   last  → array_agg(... ORDER BY <sort> ASC)[count]
+    // 由 translatePipeline 在遇到 $sort 时把排序表达式注入 ctx。
+    case '$first': {
+      const ord = alias && alias.__orderExpr ? ` ORDER BY ${alias.__orderExpr}` : '';
+      return `((array_agg(${a(arg)}${ord}))[1])`;
+    }
+    case '$last': {
+      // 不能嵌套聚合函数 cardinality(array_agg(...))；
+      // 用 DESC 排序取 [1] 等价于 ASC 排序取最后一项。
+      const descOrd = alias && alias.__orderExpr
+        ? ` ORDER BY ${alias.__orderExpr.split(', ').map((p) => p.replace(/ ASC$/, ' DESC')).join(', ')}`
+        : '';
+      return `((array_agg(${a(arg)}${descOrd}))[1])`;
+    }
     case '$size': return `jsonb_array_length(${a(arg)})`;
     case '$eq': return `(${a(arg[0])} = ${a(arg[1])})`;
     case '$ne': return `(${a(arg[0])} IS DISTINCT FROM ${a(arg[1])})`;
@@ -71,11 +96,27 @@ export function translatePipeline(table, pipeline) {
   let select = null;
   let order = '';
   let limit = '';
+  // $first/$last 需要尊重 $group 之前的 $sort 顺序（Mongo 语义）
+  let preSortExpr = null;
+  let unwindJson = null;
   const values = [];
   let idx = 1;
 
   for (const stage of pipeline) {
     const [op, arg] = Object.entries(stage)[0] || [];
+
+    if (op === '$unwind') {
+      // $unwind: '$rooms' 或 { path: '$rooms', preserveNullAndEmptyArrays }
+      const path = typeof arg === 'string' ? arg : arg?.path;
+      const preserve = typeof arg === 'object' && arg?.preserveNullAndEmptyArrays;
+      if (!path) throw new Error('$unwind 缺少 path');
+      unwindJson = {
+        path: snakePath(path),
+        raw: path.replace(/^\$/, ''),
+        preserve: Boolean(preserve),
+      };
+      continue;
+    }
 
     if (op === '$match') {
       const built = buildWhere(arg, idx);
@@ -88,14 +129,30 @@ export function translatePipeline(table, pipeline) {
     if (op === '$group') {
       const fields = [];
       const groups = [];
+      const ctx = {
+        __orderExpr: preSortExpr,
+        __unwindPath: unwindJson ? unwindJson.raw : null,
+      };
       for (const [k, v] of Object.entries(arg)) {
         if (k === '_id') {
           if (v === null) continue;
+          // 复合 _id：{ signal: '$reasonSignals', feedback: '$feedback' }
+          // 翻译为 jsonb_build_object，保持返回结构与其他分支一致（对象）
+          if (v && typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).some((x) => x.startsWith('$'))) {
+            const pairs = [];
+            for (const [subK, subV] of Object.entries(v)) {
+              pairs.push(`'${subK}', ${expr(subV, ctx)}`);
+            }
+            const sql = `jsonb_build_object(${pairs.join(', ')})`;
+            fields.push(`${sql} AS _id`);
+            groups.push(sql);
+            continue;
+          }
           const sql = expr(v, null);
           fields.push(`${sql} AS _id`);
           groups.push(sql);
         } else {
-          fields.push(`${expr(v, k)} AS "${snake(k)}"`);
+          fields.push(`${expr(v, ctx)} AS "${snake(k)}"`);
         }
       }
       select = fields.join(', ');
@@ -105,6 +162,12 @@ export function translatePipeline(table, pipeline) {
 
     if (op === '$sort') {
       const parts = Object.entries(arg).map(([k, dir]) => `"${snakePath(k)}" ${Number(dir) < 0 ? 'DESC' : 'ASC'}`);
+      // 在 $group 之前的 $sort 只影响 $first/$last 的取值顺序，
+      // 不能作为最终 ORDER BY（否则列不在 GROUP BY 中会报语法错误）。
+      if (!groupBy && !select) {
+        preSortExpr = parts.join(', ');
+        continue;
+      }
       order = ` ORDER BY ${parts.join(', ')}`;
       continue;
     }
@@ -121,7 +184,18 @@ export function translatePipeline(table, pipeline) {
   }
 
   const cols = select || '*';
-  let sql = `SELECT ${cols} FROM "${table}" WHERE ${where}`;
+  // $unwind：把 JSONB 数组展开成多行。用 LATERAL jsonb_array_elements 实现，
+  // preserveNullAndEmptyArrays=true 时保留空数组行。
+  let from = `"${table}"`;
+  if (unwindJson) {
+    const { path, preserve } = unwindJson;
+    const lateral = preserve
+      ? `LEFT JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof("${path}")='array' THEN "${path}" ELSE '[]'::jsonb END) AS _unw(elem) ON TRUE`
+      : `CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof("${path}")='array' THEN "${path}" ELSE '[]'::jsonb END) AS _unw(elem)`;
+    from = `"${table}" ${lateral}`;
+  }
+
+  let sql = `SELECT ${cols} FROM ${from} WHERE ${where}`;
   if (groupBy) sql += ` GROUP BY ${groupBy}`;
   if (having) sql += ` HAVING ${having}`;
   sql += order + limit;
