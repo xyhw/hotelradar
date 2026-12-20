@@ -1,0 +1,11 @@
+﻿# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-clear-upload-settings-token"
+description = "Enables the clear_upload_settings_token command without any pre-configured scope."
+commands.allow = ["clear_upload_settings_token"]
+
+[[permission]]
+identifier = "deny-clear-upload-settings-token"
+description = "Denies the clear_upload_settings_token command without any pre-configured scope."
+commands.deny = ["clear_upload_settings_token"]

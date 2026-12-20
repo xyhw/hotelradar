@@ -7,8 +7,23 @@ mod crypto;
 mod logging;
 mod single_instance;
 
+// 桌面客户端固定的云端 API 地址（与前端 vite.config.ts 的 __HR_CLOUD_API__ 保持一致）。
+// 目标：软件是“云端 H5 的本地集成客户端”，地址不可由用户随意更改。
+// 允许通过环境变量在构建/运行期覆盖（测试/内网场景）。
+fn cloud_api_base() -> String {
+    std::env::var("HR_CLOUD_API")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://113.44.133.77:3000".to_string())
+}
+
 struct CollectorState {
     last_url: Mutex<String>,
+    // 云端调度下发的“待完成”任务（jobId, providerHotelId）：本地采集成功时由采集命令回写 complete。
+    pending_job: Mutex<Option<(String, String)>>,
+    // 携程页面最近上报的状态（登录态/是否详情页/是否有采集按钮），供调度器决策。
+    ctrip_state: Mutex<Option<serde_json::Value>>,
 }
 
 // 本地轻量数据库（SQLite）路径
@@ -52,15 +67,24 @@ fn new_outbox_id() -> String {
     format!("{}-{}", now_millis(), nanos)
 }
 
-// 云端 API 地址校验。
-// 测试期：允许 http://<固定公网IP>:端口（明文）与 https://；仅排除明显非法输入。
-// 注意：http 明文会暴露 token 与采集数据，正式上线须收敛为仅 HTTPS（见 README/发布清单）。
+// 云端 API 地址校验：仅允许 https://，或与内置固定云端地址同源（过渡期 http+IP）。
+// 这样即便前端传错，也不会把 token/采集数据发到任意第三方地址。
 fn is_allowed_api_base(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.len() > 300 || trimmed.contains(char::is_whitespace) {
         return false;
     }
-    trimmed.starts_with("https://") || trimmed.starts_with("http://")
+    if trimmed.starts_with("https://") {
+        return true;
+    }
+    // http 仅允许与固定云端地址“同源前缀”（含 base 后的 /api/... 路径），其余 http 一律拒绝。
+    if trimmed.starts_with("http://") {
+        let fixed = cloud_api_base();
+        let fixed = fixed.trim_end_matches('/');
+        let check = format!("{fixed}/");
+        return trimmed == fixed || trimmed.starts_with(&check);
+    }
+    false
 }
 
 fn open_conn(path: &std::path::Path) -> Result<Connection, String> {
@@ -141,6 +165,23 @@ fn read_upload_settings(app: &tauri::AppHandle) -> Option<UploadSettings> {
         }
     }
     Some(settings)
+}
+
+// 退出登录：清空 Rust 侧 token（保留 apiBase/userId），避免后台仍用旧 token 同步。
+#[tauri::command]
+fn clear_upload_settings_token(app: tauri::AppHandle, caller: tauri::WebviewWindow) -> Result<(), String> {
+    if caller.label() != "main" { return Err("此操作仅允许在 HotelRadar 主窗口执行".to_string()); }
+    let path = app.path().app_local_data_dir().map_err(|error| error.to_string())?;
+    let file = path.join("upload-settings.json");
+    if let Ok(raw) = std::fs::read_to_string(&file) {
+        if let Ok(mut settings) = serde_json::from_str::<UploadSettings>(&raw) {
+            settings.token = String::new();
+            if let Ok(json) = serde_json::to_vec(&settings) {
+                let _ = std::fs::write(&file, json);
+            }
+        }
+    }
+    Ok(())
 }
 
 // 携程登录态按用户隔离：每个 userId 一个 WebView2 数据目录，互不共用。
@@ -250,10 +291,39 @@ async fn open_ctrip_browser(app: tauri::AppHandle) -> Result<(), String> {
     .map_err(|error| error.to_string())?
 }
 
-// 携程 CDN（webresource.c-ctrip.com）在本网络下走 QUIC/HTTP3 + DoH 会长时间挂起，
-// 强制 TCP + 系统 DNS 可显著加快首屏；后台节流关闭避免懒加载的房态接口被降频。
-// 注意：设置 additional_browser_args 会覆盖 wry 默认参数，需自行保留其默认三项。
-const CTRIP_WEBVIEW_ARGS: &str = "--disable-quic --disable-features=DnsOverHttps,UseDnsHttpsSvcbAlpn,Http3,msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding";
+// 打开/复用携程窗口并导航到指定详情页（用于“手动添加携程酒店”后立即打开该店）。
+// 仅允许 hotels.ctrip.com 的酒店详情页 URL。
+#[tauri::command]
+async fn open_ctrip_detail(app: tauri::AppHandle, caller: tauri::WebviewWindow, url: String) -> Result<(), String> {
+    if caller.label() != "main" { return Err("此操作仅允许在 HotelRadar 主窗口执行".to_string()); }
+    let parsed: tauri::Url = url.parse().map_err(|_| "酒店地址无效")?;
+    let ok_host = parsed.host_str() == Some("hotels.ctrip.com");
+    let ok_path = regex_is_hotel_path(parsed.path());
+    if !ok_host || !ok_path {
+        return Err("仅支持携程酒店详情页地址（https://hotels.ctrip.com/hotels/<ID>.html）".to_string());
+    }
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || ensure_ctrip_window_on(&app2, &url).map(|_| ()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+// 简易路径判断：/hotels/<数字>.html 或 /hotel/<数字>.html
+fn regex_is_hotel_path(path: &str) -> bool {
+    let p = path.trim_end_matches('/');
+    let rest = if let Some(r) = p.strip_prefix("/hotels/") { r }
+        else if let Some(r) = p.strip_prefix("/hotel/") { r }
+        else { return false; };
+    let id = rest.strip_suffix(".html").unwrap_or(rest);
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_digit())
+}
+
+// 注意：设置 additional_browser_args 会“覆盖” wry 默认参数（wry 默认仅
+//   --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection）。
+// 历史版本曾追加 --disable-quic/Http3/DnsOverHttps 等激进项以“加速首屏”，
+// 但在新版 WebView2 上会导致携程详情页白屏（同一 URL 在独立 Edge 正常）。
+// 这里只保留 wry 默认项，保证页面正常渲染；如后续确有加速需求，应逐项回归验证。
+const CTRIP_WEBVIEW_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
 
 fn enqueue_outbox(path: &std::path::Path, kind: &str, body: &serde_json::Value) -> Result<String, String> {
     let conn = open_conn(path)?;
@@ -298,7 +368,9 @@ fn post_collect_item(base: &str, token: &str, body: &serde_json::Value) -> PostO
             } else {
                 let message = value.get("error").and_then(|v| v.as_str()).unwrap_or("上传失败").to_string();
                 let code = status.as_u16();
-                if code == 400 || code == 404 || code == 422 {
+                // 409 = 业务性拒绝（HOTEL_NOT_MONITORED / CTRIP_LOGIN_WALL）：重试不会自愈，按永久失败处理，
+                // 让用户看到明确原因（如“需登录携程”），而不是无限重试。
+                if code == 400 || code == 404 || code == 422 || code == 409 {
                     PostOutcome::Permanent(message)
                 } else {
                     PostOutcome::Retryable(message)
@@ -443,15 +515,74 @@ async fn collect_ctrip_current_hotel(
         .await
         .map_err(|error| error.to_string())?;
     let (status, last_error) = outbox_item_status(&db_path, &outbox_id);
+    let last_error_text = last_error.clone().unwrap_or_default();
     let (status, message) = match status.as_str() {
         "synced" => ("synced", "采集成功，已同步至 HotelRadar".to_string()),
-        "failed" => ("failed", format!("采集已保存到本地，但云端未接收：{}", last_error.unwrap_or_default())),
+        "failed" => ("failed", format!("采集已保存到本地，但云端未接收：{}", last_error_text)),
         _ => ("pending", "已保存到本地，正在与云端同步，稍后自动重试".to_string()),
     };
+
+    // 若本次采集对应“云端下发的调度任务”，回写 job 状态（complete/fail），并清除 pending 标记。
+    // 仅当 pending 的 hotelId 与本次采集 hotelId 一致时处理，避免串任务。
+    let matched_job = app.try_state::<CollectorState>()
+        .and_then(|s| s.pending_job.lock().ok().map(|p| p.as_ref().cloned()))
+        .flatten()
+        .filter(|(_, hid)| hid == &payload.hotel_id);
+    if let Some((job_id, _hid)) = matched_job {
+        let base = cloud_api_base();
+        let enc_body = serde_json::json!({
+            "idempotencyKey": format!("{}-{}", payload.hotel_id, nonce),
+            "clientInstanceId": "windows-local",
+            "clientVersion": env!("CARGO_PKG_VERSION"),
+            "parserVersion": "ctrip-room-list-v1",
+            "hotelId": payload.hotel_id,
+            "hotelName": payload.hotel_name,
+            "detailUrl": payload.detail_url,
+            "checkIn": payload.check_in,
+            "checkOut": payload.check_out,
+            "scrapedAt": payload.scraped_at,
+            "roomList": payload.room_list,
+            "rooms": upload_rooms,
+        });
+        let job_token = settings.token.clone();
+        // 注意：此处处于 async 命令的线程（tokio worker）；sched_http 用 reqwest::blocking，
+        // 必须放到 spawn_blocking，否则会 panic（Cannot drop a runtime in a context where blocking is not allowed）。
+        let job_id_c = job_id.clone();
+        let status_c = status.clone();
+        let message_c = message.clone();
+        let last_err = last_error_text.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            if status_c == "synced" {
+                let _ = sched_http("POST", &format!("{base}/api/desktop/ctrip/jobs/{job_id_c}/complete"), &job_token, Some(enc_body));
+            } else {
+                let code = if status_c == "failed" {
+                    if last_err.contains("需要登录") || last_err.contains("登录墙") { "CTRIP_LOGIN_WALL" } else { "SYNC_FAILED" }
+                } else { "PENDING_SYNC" };
+                let _ = sched_http("POST", &format!("{base}/api/desktop/ctrip/jobs/{job_id_c}/fail"), &job_token, Some(serde_json::json!({
+                    "errorCode": code,
+                    "errorLayer": "DESKTOP",
+                    "errorMessage": message_c,
+                })));
+            }
+        }).await;
+        if let Some(state) = app.try_state::<CollectorState>() {
+            if let Ok(mut p) = state.pending_job.lock() { *p = None; }
+        }
+    }
+
     Ok(serde_json::json!({ "status": status, "message": message, "outboxId": outbox_id }))
 }
 
 // 采集面板在向用户展示“采集成功”倒计时结束后调用：回主界面并关闭携程窗口
+#[tauri::command]
+fn ctrip_report_state(app: tauri::AppHandle, caller: tauri::WebviewWindow, state: serde_json::Value) -> Result<(), String> {
+    if caller.label() != "ctrip-browser" { return Ok(()); }
+    if let Some(st) = app.try_state::<CollectorState>() {
+        if let Ok(mut s) = st.ctrip_state.lock() { *s = Some(state); }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn finish_ctrip_collection(app: tauri::AppHandle, caller: tauri::WebviewWindow, message: String) -> Result<(), String> {
     if caller.label() != "ctrip-browser" { return Err("请在携程浏览器中操作".to_string()); }
@@ -709,6 +840,201 @@ fn spawn_outbox_sync_loop(app: tauri::AppHandle) {
     });
 }
 
+// ---------------------------------------------------------------------------
+// 本地携程采集调度器（ctrip 作为“第四采集源”：云端入队 → 本地认领 → 采集 → 回写）
+// ---------------------------------------------------------------------------
+
+// 阻塞式 POST/GET：调度器线程专用（无 WebviewWindow caller），带 Bearer token。
+fn sched_http(
+    method: &str,
+    url: &str,
+    token: &str,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(40))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut req = match method {
+        "POST" => client.post(url),
+        _ => client.get(url),
+    };
+    if !token.is_empty() {
+        req = req.bearer_auth(token);
+    }
+    if let Some(b) = body {
+        req = req.json(&b);
+    }
+    let resp = req.send().map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let value: serde_json::Value = resp.json().unwrap_or_else(|_| serde_json::json!({}));
+    if !status.is_success() {
+        return Err(format!("HTTP{}: {}", status.as_u16(), value.get("error").and_then(|v| v.as_str()).unwrap_or("request failed")));
+    }
+    Ok(value)
+}
+
+// 确保携程窗口存在并“真正”导航到目标详情页；返回窗口句柄。
+// 关键：导航是异步的，刚建窗时可能还是 about:blank；这里轮询确认 URL 到达目标，
+// 未到达则重试 navigate，避免后续“窗口是空白、采集按钮不存在”白等。
+fn ensure_ctrip_window_on(app: &tauri::AppHandle, detail_url: &str) -> Result<tauri::WebviewWindow, String> {
+    let target: tauri::Url = detail_url.parse().map_err(|_| "酒店地址无效")?;
+    let desired_path = target.path().to_string();
+    let win = if let Some(win) = app.get_webview_window("ctrip-browser") {
+        win
+    } else {
+        open_ctrip_window(app).map_err(|e| e.to_string())?;
+        app.get_webview_window("ctrip-browser").ok_or("携程窗口创建失败")?
+    };
+    let start = SystemTime::now();
+    loop {
+        let cur = win.url().ok();
+        let cur_path = cur.as_ref().map(|u| u.path().to_string()).unwrap_or_default();
+        if cur_path == desired_path {
+            return Ok(win);
+        }
+        // 未到达目标：重试导航
+        if win.navigate(target.clone()).is_err() {
+            // 忽略瞬时错误，下一轮再试
+        }
+        if start.elapsed().map(|d| d.as_millis() as u64).unwrap_or(0) > 25_000 {
+            let cur_str = cur.as_ref().map(|u| u.to_string()).unwrap_or_default();
+            return Err(format!("导航到酒店详情页超时（当前: {cur_str}）"));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+// 触发携程窗口内的一次自动采集（fire-and-forget）。
+// 采集成功后由 collect_ctrip_current_hotel 命令负责回写 complete（见 pending_job 机制）。
+// 不再强依赖 ready()：只要按钮存在且空闲就点（页面懒加载时 ready 可能长期为 false）。
+fn trigger_ctrip_collect(win: &tauri::WebviewWindow) {
+    let _ = win.eval(
+        "(function(){try{var a=window.__hrCtripAuto;if(a&&a.collectNow){a.collectNow();return;}if(a&&a.run){a.run();return;}var b=document.getElementById('hr-collector-button');if(b&&b.dataset.busy!=='1'&&!b.disabled){b.click();}}catch(e){}})()",
+    );
+}
+
+fn ctrip_schedule_tick(app: &tauri::AppHandle) {
+    let Some(settings) = read_upload_settings(app) else { return; };
+    if settings.token.trim().is_empty() {
+        return;
+    }
+    let base = cloud_api_base();
+    // 1) 认领一条任务
+    let claimed = match sched_http("POST", &format!("{base}/api/desktop/ctrip/jobs/claim"), &settings.token, Some(serde_json::json!({}))) {
+        Ok(v) => v,
+        Err(e) => { logging::warn(&format!("[sched] claim 失败: {e}")); return; }
+    };
+    let job = claimed.get("job").cloned().unwrap_or(serde_json::Value::Null);
+    if job.is_null() {
+        return; // 无到期任务
+    }
+    let job_id = job.get("jobId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let hotel_id = job.get("providerHotelId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let detail_url = format!("https://hotels.ctrip.com/hotels/{hotel_id}.html");
+    if job_id.is_empty() || hotel_id.is_empty() {
+        logging::warn("[sched] 认领任务字段缺失，跳过");
+        return;
+    }
+    logging::info(&format!("[sched] 认领 ctrip 任务 job={job_id} hotelId={hotel_id}"));
+
+    // 2) 先确保携程窗口存在（新用户/未登录时停在首页，便于登录；不直接冲详情页）
+    if app.get_webview_window("ctrip-browser").is_none() {
+        if let Err(e) = open_ctrip_window(app) {
+            logging::warn(&format!("[sched] 打开携程窗口失败 job={job_id}: {e}"));
+            let _ = sched_http("POST", &format!("{base}/api/desktop/ctrip/jobs/{job_id}/fail"), &settings.token, Some(serde_json::json!({ "errorCode": "OPEN_FAILED", "errorLayer": "DESKTOP", "errorMessage": e.to_string() })));
+            return;
+        }
+    }
+
+    // 说明：不再用“页面文本”预判登录态（不可靠）。直接去详情页尝试采集：
+    //   已登录 → 采到价格 → complete 成功；
+    //   未登录 → 价格隐藏，采集脚本/后端判定登录墙 → 上报 CTRIP_LOGIN_WALL（并让用户去首页登录）。
+    // 3) 登记 pending（由采集命令 collect_ctrip_current_hotel 成功后负责回写 complete）
+    if let Some(state) = app.try_state::<CollectorState>() {
+        if let Ok(mut p) = state.pending_job.lock() {
+            *p = Some((job_id.clone(), hotel_id.clone()));
+        }
+    }
+
+    // 4) 导航到详情页并触发采集
+    let nav = ensure_ctrip_window_on(app, &detail_url);
+    if let Err(e) = nav {
+        logging::warn(&format!("[sched] 打开/导航携程失败 job={job_id}: {e}"));
+        if let Some(state) = app.try_state::<CollectorState>() {
+            if let Ok(mut p) = state.pending_job.lock() { *p = None; }
+        }
+        let _ = sched_http("POST", &format!("{base}/api/desktop/ctrip/jobs/{job_id}/fail"), &settings.token, Some(serde_json::json!({ "errorCode": "OPEN_FAILED", "errorLayer": "DESKTOP", "errorMessage": e })));
+        return;
+    }
+    let win = nav.unwrap();
+
+    // 诊断：记录携程窗口当前 URL（确认导航是否落到目标详情页）
+    if let Ok(u) = win.url() {
+        logging::info(&format!("[sched] 携程窗口当前 URL: {u}"));
+    }
+
+    // 轮询触发采集 + 等 pending 被消费（采集命令回写成功后会清空 pending），最多 90s。
+    // 同时读取页面采集状态：need_login/failed 时立即失败（不再空等），done_ok 时等 complete 回写。
+    let start = SystemTime::now();
+    loop {
+        let elapsed = start.elapsed().map(|d| d.as_millis() as u64).unwrap_or(0);
+        if elapsed > 90_000 {
+            if let Some(state) = app.try_state::<CollectorState>() {
+                if let Ok(mut p) = state.pending_job.lock() { *p = None; }
+            }
+            logging::warn(&format!("[sched] 采集超时 job={job_id}"));
+            let _ = sched_http("POST", &format!("{base}/api/desktop/ctrip/jobs/{job_id}/fail"), &settings.token, Some(serde_json::json!({ "errorCode": "TIMEOUT", "errorLayer": "DESKTOP", "errorMessage": "本地采集超时（页面未就绪）" })));
+            return;
+        }
+        // pending 被消费（清空）说明采集命令已处理（成功则已 complete，失败则自行 fail）
+        let still_pending = app
+            .try_state::<CollectorState>()
+            .and_then(|s| s.pending_job.lock().ok().map(|p| p.is_some()))
+            .unwrap_or(false);
+        if !still_pending {
+            logging::info(&format!("[sched] 任务已处理 job={job_id}"));
+            return;
+        }
+        // 读取页面采集状态：need_login/failed 立即失败（早失败早提示，不空等）
+        let collect_status = app
+            .try_state::<CollectorState>()
+            .and_then(|s| s.ctrip_state.lock().ok().map(|v| v.clone()))
+            .flatten()
+            .and_then(|v| v.get("collectStatus").and_then(|x| x.as_str()).map(|s| s.to_string()))
+            .unwrap_or_default();
+        // 诊断：每轮记录页面采集状态（排查“未登录不早失败”时非常有用）
+        logging::info(&format!("[sched] 轮询 job={job_id} collectStatus={collect_status}"));
+        if collect_status == "need_login" || collect_status == "failed" {
+            if let Some(state) = app.try_state::<CollectorState>() {
+                if let Ok(mut p) = state.pending_job.lock() { *p = None; }
+            }
+            let msg = if collect_status == "need_login" { "携程价格需要登录：请在携程浏览器登录后重试" } else { "本地采集失败" };
+            logging::warn(&format!("[sched] 采集提前失败 job={job_id} status={collect_status}"));
+            let _ = sched_http("POST", &format!("{base}/api/desktop/ctrip/jobs/{job_id}/fail"), &settings.token, Some(serde_json::json!({ "errorCode": if collect_status == "need_login" { "CTRIP_LOGIN_WALL" } else { "SCRAPE_FAILED" }, "errorLayer": "DESKTOP", "errorMessage": msg })));
+            return;
+        }
+        trigger_ctrip_collect(&win);
+        std::thread::sleep(Duration::from_secs(6));
+    }
+}
+
+fn spawn_ctrip_scheduler_loop(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        // 首次延迟，避免与启动期抢资源
+        std::thread::sleep(Duration::from_secs(15));
+        loop {
+            // 调度暂停开关
+            let paused = std::env::var("HR_CTRIP_SCHED_PAUSED").ok().as_deref() == Some("1");
+            if !paused {
+                ctrip_schedule_tick(&app);
+            }
+            // 60s 一次（实际采集间隔由云端套餐决定；本地只控制“轮询认领”频率）
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    });
+}
+
 fn open_ctrip_window(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     // 打开携程首页而不是 /user/login：登录页无论是否已登录都会显示登录表单，
     // 会让用户误以为掉登录态。首页能正确反映真实登录状态（显示“尊敬的会员”）。
@@ -736,8 +1062,11 @@ fn open_ctrip_window(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::E
             let is_login = payload.url().host_str() == Some("passport.ctrip.com")
                 && payload.url().path() == "/user/login";
             let title = match payload.event() {
+                // 注意：携程常有统计/CDN 资源长时间挂起，load Finished 可能永不触发。
+                // 因此标题不依赖 load 完成：只要导航开始，非登录页就直接显示“携程浏览器”，
+                // 避免窗口长期停在“正在打开…”，让用户误以为没打开。
                 tauri::webview::PageLoadEvent::Started => {
-                    if is_login { "携程登录" } else { "携程浏览器 · 正在打开…" }
+                    if is_login { "携程登录" } else { "携程浏览器" }
                 }
                 tauri::webview::PageLoadEvent::Finished => {
                     if is_login { "携程登录" } else { "携程浏览器" }
@@ -772,7 +1101,7 @@ pub fn run() {
         return;
     }
     tauri::Builder::default()
-        .manage(CollectorState { last_url: Mutex::new(String::new()) })
+        .manage(CollectorState { last_url: Mutex::new(String::new()), pending_job: Mutex::new(None), ctrip_state: Mutex::new(None) })
         .setup(|app| {
             // 日志尽早初始化，保证 panic hook 在后续所有逻辑之前就位
             let data_dir = app.path().app_local_data_dir()?;
@@ -782,6 +1111,7 @@ pub fn run() {
             app.manage(LocalDb { path: db_path });
             logging::info(&format!("HotelRadar 启动, version={}", env!("CARGO_PKG_VERSION")));
             spawn_outbox_sync_loop(app.handle().clone());
+            spawn_ctrip_scheduler_loop(app.handle().clone());
             Ok(())
         })
         // 携程窗口点 ✕ 不再拦截：真正关闭并销毁 WebView2。
@@ -800,7 +1130,10 @@ pub fn run() {
             local_collections_get,
             outbox_clear_synced,
             outbox_retry_failed,
-            finish_ctrip_collection
+            finish_ctrip_collection,
+            clear_upload_settings_token,
+            ctrip_report_state,
+            open_ctrip_detail
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -808,7 +1141,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{enqueue_outbox, init_local_db, is_allowed_api_base, migrate_profile_dir, open_conn, read_outbox_payload, sanitize_user_id};
+    use super::{enqueue_outbox, init_local_db, is_allowed_api_base, migrate_profile_dir, open_conn, read_outbox_payload, sanitize_user_id, cloud_api_base};
     use rusqlite::params;
     use std::path::{Path, PathBuf};
 
@@ -1010,11 +1343,15 @@ mod tests {
     }
 
     #[test]
-    fn api_base_allows_http_ip_https_and_rejects_junk() {
-        // 测试期：http 固定 IP 与 https 都应放行
-        assert!(is_allowed_api_base("http://203.0.113.10:3000"));
+    fn api_base_https_and_fixed_cloud_allowed_others_http_rejected() {
+        // https 一律放行
         assert!(is_allowed_api_base("https://api.example.com"));
-        assert!(is_allowed_api_base("http://127.0.0.1:3000"));
+        // 与内置固定云端地址同源（http+IP:端口，含后续路径）放行
+        assert!(is_allowed_api_base(&cloud_api_base()));
+        assert!(is_allowed_api_base(&format!("{}/api/auth/register", cloud_api_base().trim_end_matches('/'))));
+        // 其它 http（任意 IP/域名）一律拒绝：防止把 token/采集数据发到第三方
+        assert!(!is_allowed_api_base("http://203.0.113.10:3000"));
+        assert!(!is_allowed_api_base("http://127.0.0.1:3000"));
         // 非法输入应拒绝
         assert!(!is_allowed_api_base("ftp://x"));
         assert!(!is_allowed_api_base("203.0.113.10:3000"));

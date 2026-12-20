@@ -1,0 +1,11 @@
+﻿# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-ctrip-detail"
+description = "Enables the open_ctrip_detail command without any pre-configured scope."
+commands.allow = ["open_ctrip_detail"]
+
+[[permission]]
+identifier = "deny-open-ctrip-detail"
+description = "Denies the open_ctrip_detail command without any pre-configured scope."
+commands.deny = ["open_ctrip_detail"]

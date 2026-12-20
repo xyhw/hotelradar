@@ -19,6 +19,9 @@
                         "allow-local-collections-get",
                         "allow-outbox-clear-synced",
                         "allow-outbox-retry-failed",
-                        "allow-finish-ctrip-collection"
+                        "allow-finish-ctrip-collection",
+                        "allow-open-ctrip-detail",
+                        "allow-clear-upload-settings-token",
+                        "allow-ctrip-report-state"
                     ]
 }

@@ -35,7 +35,18 @@
         const bsi = s.bookingStatusInfo || {};
         const hidden = bsi.isHidePrice === true || String(bsi.buttonText || '').includes('登录');
         const price = hidden ? 0 : (Number((s.priceInfo || {}).price) || 0);
-        const stock = bsi.isFullRoom === true ? 0 : (Number(bsi.remainRoomQuantity) > 0 ? Number(bsi.remainRoomQuantity) : 0);
+        // 库存口径与后端 deriveRoomStock 对齐：
+        //  - 售罄（isFullRoom / 按钮文案含售罄）→ 0
+        //  - OTA 哨兵值（9999/99999/99990 等“不限量占位”）→ 未知(null)，绝不当成真实余量或“充足”
+        //  - 正数 → 真实余量；缺失/非法 → 未知(null)
+        let stock = null;
+        const soldOut = bsi.isFullRoom === true || /已订完|订完|订满|满房|售罄/.test(String(bsi.buttonText || ''));
+        const qn = Number(bsi.remainRoomQuantity);
+        if (soldOut) {
+          stock = 0;
+        } else if (Number.isFinite(qn) && qn > 0) {
+          stock = (qn === 9999 || qn === 99999 || qn === 99990) ? null : qn;
+        }
         const physId = String(s.physicalRoomId || '');
         const p = byId.get(physId) || {};
         const roomType = String(p.name || s.name || '未知房型');
@@ -264,12 +275,14 @@
       }, 1000);
     };
 
-    button.onclick = async () => {
+    const doCollect = async () => {
       if (button.dataset.busy === '1') { status.textContent = '正在采集中，请稍候…'; return; }
-      if (document.readyState !== 'complete') { status.textContent = '页面加载中，请稍候后再采集'; return; }
+      // 不强制 document.readyState==='complete'：携程常有统计/CDN 资源长时间挂起导致 load 永不完成，
+      // 但详情页主体与房态接口此时已可用。只要已识别到酒店详情页即可尝试采集。
       const currentHotel = readHotel();
       if (!currentHotel) { status.textContent = '请先打开携程酒店详情页'; return; }
       setBusy();
+      try { window.__hrCollectStatus = 'collecting'; } catch {}
       button.textContent = '正在读取房价…';
       const watchdog = st(() => {
         if (button.dataset.busy === '1') {
@@ -293,6 +306,7 @@
           track.style.display = 'none';
           status.textContent = '未读取到房价数据，请向下滚动页面，待房型列表出现后重试';
           setResult(false, '未读到房价 · 点击重试');
+          try { window.__hrCollectStatus = 'need_login'; } catch {}
           return;
         }
         setProgress(75, '已读取房态，正在解析房型…');
@@ -306,7 +320,18 @@
         }
         const hotel = readHotel() || currentHotel;
         const normalizedRooms = normalizeRooms(latest);
+        // 未登录/价格隐藏时，携程不渲染房型或所有价格均为 0：此时绝不能把“0 价房型”当有效数据上传。
+        // 明确判定为“需登录”，留在详情页提示用户，等登录后再采。
+        const hasPositivePrice = (normalizedRooms || []).some((r) => (r.rates || []).some((rt) => Number(rt.price) > 0));
+        if (!normalizedRooms.length || !hasPositivePrice) {
+          track.style.display = 'none';
+          status.textContent = '价格需登录才能读取：请在右上角登录携程后，再点本按钮采集';
+          setResult(false, '需登录携程 · 登录后点采集');
+          try { window.__hrCollectStatus = 'need_login'; } catch {}
+          return;
+        }
         const payload = { hotelId: hotel.id, hotelName: hotel.name, detailUrl: hotel.url, checkIn, checkOut, roomList: latest, rooms: normalizedRooms.length ? normalizedRooms : null, scrapedAt: new Date().toISOString() };
+        try { window.__hrCtripAuto = window.__hrCtripAuto || {}; window.__hrCtripAuto.lastPayload = payload; } catch {}
         const invoke = window.__TAURI_INTERNALS__?.invoke;
         if (!invoke) throw new Error('本地采集桥接未就绪，请重启桌面软件');
         setProgress(90, '正在上传至 HotelRadar…');
@@ -324,8 +349,15 @@
           beginFinish(okMsg, roomCount);
         } else if (syncStatus === 'failed') {
           track.style.display = 'none';
-          status.textContent = `已存本地，但云端未接收：${result?.message || '请检查'}（可在主界面点“立即同步/重试失败”）`;
-          setResult(false, '已存本地 · 云端同步失败');
+          const msg = String(result?.message || '请检查');
+          // 方案 B：登录墙时留在详情页，明确提示“价格需登录，请登录后点采集”
+          if (/需要登录|登录/.test(msg)) {
+            status.textContent = '价格需登录才能读取：请在右上角登录携程后，再点本按钮采集';
+            setResult(false, '需登录携程 · 登录后点采集');
+          } else {
+            status.textContent = `云端未接收：${msg}`;
+            setResult(false, '采集失败 · 点击重试');
+          }
         } else {
           setProgress(100, result?.message || '已保存到本地，正在自动同步云端…');
           setResult(false, '已存本地 · 待同步');
@@ -335,29 +367,25 @@
         track.style.display = 'none';
         status.textContent = `采集失败：${message}`;
         setResult(false, '采集失败 · 点击重试');
+        try { window.__hrCollectStatus = 'failed'; } catch {}
       } finally {
         clearTimeout(watchdog);
       }
     };
+    button.onclick = doCollect;
+    // 供桌面端 Rust 调度器直接调用（不依赖按钮是否被点击/禁用），确保自动采集一定能触发
+    window.__hrCtripAuto = window.__hrCtripAuto || {};
+    window.__hrCtripAuto.collectNow = doCollect;
+    // 若调度器在面板就绪前就下发了“自动采集”请求，这里补执行
+    if (window.__hrCtripAuto.pendingCollect) {
+      window.__hrCtripAuto.pendingCollect = false;
+      setTimeout(() => { try { doCollect(); } catch {} }, 300);
+    }
 
-    // 页面加载期间在按钮上给出反馈，并在未加载完时禁用采集，加载完成后自动恢复
-    let loadingShown = false;
-    setInterval(() => {
-      try {
-        if (button.dataset.busy === '1') return;
-        if (document.readyState === 'complete') {
-          if (loadingShown) { loadingShown = false; setIdle(); }
-          return;
-        }
-        if (!loadingShown) {
-          loadingShown = true;
-          button.disabled = true;
-          button.style.background = '#94a3b8';
-          button.style.cursor = 'progress';
-          button.textContent = '页面加载中…';
-        }
-      } catch {}
-    }, 500);
+    // 注意：不因 document.readyState!=='complete' 禁用按钮。
+    // 携程常有统计/CDN 资源长时间挂起，未登录页面 readyState 可能永远停在 loading；
+    // 若因此禁用按钮，自动采集将永远无法触发（只能空等超时）。
+    // 采集按钮始终可点；页面未就绪时点击会在采集流程内给出“需登录/未读到房价”的明确提示。
     panel.append(title, status, track, button);
     document.body.appendChild(panel);
   }
@@ -425,6 +453,8 @@
   // 同时把“关闭”行为改成隐藏窗口，避免销毁 WebView2 导致重开卡死。
   (function () {
     const resetPanel = () => {
+      // 新页面/重开窗口：重置采集状态，避免上一轮 need_login/failed 残留导致立即失败
+      try { window.__hrCollectStatus = 'idle'; } catch {}
       const status = document.getElementById('hr-collector-status');
       const button = document.getElementById('hr-collector-button');
       const onDetail = Boolean(readHotel());
@@ -445,4 +475,62 @@
       if (location.hostname.endsWith('ctrip.com')) ensurePanel();
     } catch {}
   }, 1000);
+
+  // 自动调度钩子：供桌面端 Rust 调度器驱动（云端下发任务 → 本地执行）。
+  // 不改变手动点击行为，仅额外暴露：
+  //   window.__hrCtripAuto.run()  → 触发一次“采集当前酒店”
+  //   window.__hrCtripAuto.lastPayload  → 最近一次采集构建的上传载荷（含 hotelId/checkIn 等）
+  window.__hrCtripAuto = window.__hrCtripAuto || {};
+  // 调度器可能在采集面板创建前就调用：先挂起，等 ensurePanel 建好后自动执行
+  // 注意：只在“真实 collectNow（面板就绪后定义）”尚未存在时兜底，避免覆盖它。
+  if (typeof window.__hrCtripAuto.collectNow !== 'function') {
+    window.__hrCtripAuto.collectNow = function () {
+      window.__hrCtripAuto.pendingCollect = true;
+      try { if (location.hostname.endsWith('ctrip.com')) ensurePanel(); } catch {}
+    };
+  }
+  window.__hrCtripAuto.run = function () {
+    try {
+      const btn = document.getElementById('hr-collector-button');
+      if (btn && btn.dataset.busy !== '1' && !btn.disabled) { btn.click(); return true; }
+    } catch {}
+    return false;
+  };
+  window.__hrCtripAuto.ready = function () {
+    try {
+      const btn = document.getElementById('hr-collector-button');
+      // 不要求 readyState==='complete'（携程资源常挂起）；只要采集按钮存在且空闲即可
+      return !!(btn && btn.dataset.busy !== '1' && !btn.disabled);
+    } catch { return false; }
+  };
+  // 上报当前页面状态给 Rust（Rust 的 eval 读不回值，只能由页面主动上报）
+  function reportState() {
+    try {
+      const invoke = window.__TAURI_INTERNALS__?.invoke;
+      if (!invoke) return;
+      const host = location.hostname || '';
+      const onCtrip = host.endsWith('ctrip.com');
+      const onDetail = /\/hotels?\/\d+/.test(location.pathname);
+      // 登录态粗判：首页出现“尊敬的会员/我的携程/退出”或不存在“登录/注册”入口
+      const bodyText = (document.body && document.body.innerText || '').slice(0, 4000);
+      const hasLoginEntry = /登录\s*[|｜/]?\s*注册|立即登录|请登录/.test(bodyText);
+      const hasMember = /尊敬的会员|我的携程|退出登录|个人中心/.test(bodyText);
+      const loggedIn = hasMember || (onCtrip && !hasLoginEntry);
+      const btn = document.getElementById('hr-collector-button');
+      invoke('ctrip_report_state', { state: {
+        url: location.href,
+        onCtrip,
+        onDetail,
+        loggedIn,
+        hasButton: !!btn,
+        busy: !!(btn && btn.dataset.busy === '1'),
+        readyState: document.readyState,
+        // 采集结论（供 Rust 调度器快速判断，避免空等超时）：
+        //   idle / collecting / done_ok / need_login / failed
+        collectStatus: (window.__hrCollectStatus || 'idle'),
+      }}).catch(() => {});
+    } catch {}
+  }
+  window.__hrCtripAuto.report = reportState;
+  setInterval(reportState, 3000);
 })();
