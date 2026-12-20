@@ -52,8 +52,8 @@ router.get('/search', async (req, res, next) => {
     if (resolvedProviderId !== rawProviderId) {
       return res.status(400).json({ error: '无效集团类型' });
     }
-    const { rows: results, meta } = await searchHotels(q, city, { providerId: resolvedProviderId });
-    res.json({ results, meta });
+    const { rows: results, meta, errors: searchErrors } = await searchHotels(q, city, { providerId: resolvedProviderId });
+    res.json({ results, meta, errors: searchErrors || [] });
   } catch (err) { next(err); }
 });
 
@@ -279,12 +279,18 @@ router.post('/monitor',
       hotelId: rawHotelId,
     });
 
-    if (!ctx.providerHotelId || !name) return res.status(400).json({ error: '缺少酒店信息' });
+    if (!ctx.providerHotelId) return res.status(400).json({ error: '缺少酒店信息' });
+    // ctrip 手动添加（粘贴详情页链接/ID）时可能没有酒店名，用 ID 占位，等本地采集成功后由采集回写真实名。
+    const resolvedName = String(name || '').trim()
+      || (ctx.providerId === 'ctrip' ? `携程酒店 ${ctx.providerHotelId}` : '');
+    if (!resolvedName) return res.status(400).json({ error: '缺少酒店信息' });
 
     const count = await MonitorList.countDocuments({ userId: req.user._id, isActive: true });
     const entitlements = await getUserEntitlements(req.user);
     const hotelLimit = Number(entitlements?.hotelLimit ?? 1);
-    if (count >= hotelLimit) {
+    // 若该店已在监控列表（重复添加/幂等更新），不占用新名额、不拦截。
+    const alreadyMonitored = await MonitorList.exists({ userId: req.user._id, hotelId: ctx.hotelId });
+    if (!alreadyMonitored && count >= hotelLimit) {
       return res.status(403).json({ error: `当前套餐最多监控 ${hotelLimit} 家酒店，请升级套餐` });
     }
 
@@ -322,7 +328,7 @@ router.post('/monitor',
         hotelId: ctx.hotelId,
         providerId: ctx.providerId,
         providerHotelId: ctx.providerHotelId,
-        name,
+        name: resolvedName,
         brand,
         brandCode: String(brandCode || '').trim(),
         city,

@@ -23,6 +23,18 @@ const SCRAPE_QUEUE_DISABLED = process.env.SCRAPE_QUEUE_DISABLED === 'true';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// 安全毫秒差：任一缺失/非法 → null，并夹到 [0, 2^31-1]，
+// 避免把绝对时间戳/越界值写入 PG 的 INTEGER 列（durationMs/scrapeDurationMs）。
+function safeDurationMs(finishedAt, startedLike) {
+  if (startedLike == null) return null;
+  const end = finishedAt instanceof Date ? finishedAt.getTime() : new Date(finishedAt).getTime();
+  const start = startedLike instanceof Date ? startedLike.getTime() : new Date(startedLike).getTime();
+  if (!Number.isFinite(end) || !Number.isFinite(start)) return null;
+  const diff = end - start;
+  if (diff < 0) return 0;
+  return Math.min(Math.round(diff), 2147483647);
+}
+
 function withTimeout(promise, timeoutMs, label = 'task_timeout') {
   let timer;
   const timeoutPromise = new Promise((_, reject) => {
@@ -1454,8 +1466,8 @@ async function persistSuccessfulScrape({ user, hotel, job, data, fetchRetryUsed,
     await ScrapeJob.findByIdAndUpdate(job._id, {
       status: 'success',
       finishedAt,
-      durationMs: finishedAt - job.queuedAt,
-      scrapeDurationMs: job.startedAt ? finishedAt - new Date(job.startedAt) : null,
+      durationMs: safeDurationMs(finishedAt, job.queuedAt),
+      scrapeDurationMs: safeDurationMs(finishedAt, job.startedAt),
       scrapeRecordId: saved._id,
       retryCount: fetchRetryUsed,
       errorMessage: '',
@@ -1692,7 +1704,7 @@ export async function executeMainJob(job) {
   await ScrapeJob.findByIdAndUpdate(job._id, {
     status: 'success',
     finishedAt,
-    durationMs: finishedAt - new Date(job.queuedAt),
+    durationMs: safeDurationMs(finishedAt, job.queuedAt),
     scrapeRecordId: persisted[0]?.saved?._id || null,
     retryCount: fetchRetryUsed,
     errorMessage: '',
@@ -1808,7 +1820,7 @@ export async function executeFuture7dJob(job) {
 /**
  * 主采成功后派生竞争圈 job（按每用户配置分别派生）
  */
-async function spawnCompetitorJob(job, user, hotel, savedRecord) {
+export async function spawnCompetitorJob(job, user, hotel, savedRecord) {
   const { enqueueCompetitorJob } = await import('./scrapeQueue.mjs');
   const monitorConfig = await MonitorList.findOne({ userId: user._id, hotelId: hotel.hotelId }).lean();
   const competitorHotels = Array.isArray(monitorConfig?.competitorHotels) ? monitorConfig.competitorHotels : [];

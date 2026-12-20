@@ -33,12 +33,18 @@ const SOLD_OUT_TEXT_PATTERN = /已订完|订完|订满|满房|售罄/;
 
 // ---- 纯函数判定（供单测） ----
 
-// 库存推导：售罄态（isFullRoom/按钮文案）→ 0；否则取 remainRoomQuantity（9999=不限量占位，向下兼容原样透出）
+// 库存推导：
+//  - 售罄态（isFullRoom / 按钮文案含售罄）→ 0
+//  - 平台哨兵值（9999/99999/99990 等“不限量占位”）→ null（未知）——绝不当成真实余量（否则误判“库存充足”）
+//  - 正数 → 真实余量；缺失/非法 → 0（无库存信息时保守视为 0）
+const STOCK_SENTINEL_VALUES = new Set([9999, 99999, 99990]);
 export function deriveRoomStock(bookingStatusInfo = {}) {
   const text = String(bookingStatusInfo?.buttonText || '');
   if (bookingStatusInfo?.isFullRoom === true || SOLD_OUT_TEXT_PATTERN.test(text)) return 0;
   const n = Number(bookingStatusInfo?.remainRoomQuantity);
-  return Number.isFinite(n) && n > 0 ? n : 0;
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  if (STOCK_SENTINEL_VALUES.has(n)) return null;
+  return n;
 }
 
 // 价格推导：门禁（isHidePrice/按钮含「登录」）→ price 0 + hidden 标记；正常取 priceInfo.price
@@ -114,7 +120,9 @@ export function parseRoomListResponse(json) {
 
     const stock = deriveRoomStock(bsi);
     const { price, hidden } = deriveRoomPrice(bsi, pi);
-    if (hidden && stock > 0) hiddenCount++;
+    // 价格隐藏且该房型“有房”（真实余量>0 或余量未知 null）→ 计为登录墙信号。
+    // 注意：stock=null 表示平台哨兵值（余量未知），不能因 null 而漏判登录墙。
+    if (hidden && (stock == null || stock > 0)) hiddenCount++;
 
     const roomType = String(phys.name || sale?.name || '').trim() || '未知房型';
     const groupKey = physId || roomType;
@@ -138,7 +146,10 @@ export function parseRoomListResponse(json) {
       };
       groupedRooms.set(groupKey, existing);
     } else {
-      existing.maxRoom = Math.max(existing.maxRoom, stock);
+      // stock 可能为 null（未知哨兵值），避免 Math.max(null) 把“未知”压成 0
+      if (stock != null) {
+        existing.maxRoom = existing.maxRoom == null ? stock : Math.max(existing.maxRoom, stock);
+      }
       if (!existing.area && phys.areaInfo?.title) existing.area = String(phys.areaInfo.title);
       if (!existing.bedType && phys.bedInfo?.title) existing.bedType = String(phys.bedInfo.title);
       if (!existing.window && phys.windowInfo?.title) existing.window = String(phys.windowInfo.title);

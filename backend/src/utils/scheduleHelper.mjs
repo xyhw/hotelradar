@@ -25,8 +25,17 @@ async function getCfg(key) {
   return DEFAULTS[key];
 }
 
-// 暂停窗口检查（支持后台动态配置）
-export async function checkScrapeWindowAsync() {
+// 暂停窗口检查。
+// - 传入 entitlements（套餐权益）时：窗口取自该用户套餐定义（单一源，支持按档差异化）。
+// - 未传入时：回退全局 SystemConfig（兼容旧调用点/脚本）。
+export async function checkScrapeWindowAsync(entitlements = null) {
+  if (entitlements) {
+    const windows = [
+      { start: Number(entitlements.scrapeWindowStart), end: Number(entitlements.scrapeWindowEnd) },
+      { start: Number(entitlements.scrapeWindow2Start), end: Number(entitlements.scrapeWindow2End) },
+    ];
+    return !isInScrapePause(dayjs().hour(), windows);
+  }
   // 双停采窗口（2026-11-08）：夜间 02-06 + 上午 08-12（酒店下午退房、房态退房后才更新，
   // 上午采集性价比低——实测 19% 采集量仅换 4% 价格 + 8% 房态信息）。
   // start === end 或配置缺失时该窗口禁用；手动采集不走此门。
@@ -49,9 +58,17 @@ export function checkScrapeWindow() {
   ]);
 }
 
-// 根据套餐获取采集间隔（分钟），优先读取套餐权益定义中的 monitorIntervalMin
-export async function getScrapeIntervalMinAsync(plan) {
+// 根据套餐权益获取采集间隔（分钟）。
+// 传入 entitlements（getUserEntitlements 产物）时直接用其 monitorIntervalMin（推荐：已做过期结算）；
+// 只传 plan 字符串时退化用 getPlanDefinition（注意：调用方应先 resolveActivePlan）。
+export async function getScrapeIntervalMinAsync(planOrEntitlements) {
   const minLimit = await getMonitorIntervalMinLimit();
+  if (planOrEntitlements && typeof planOrEntitlements === 'object') {
+    const n = Number(planOrEntitlements.monitorIntervalMin);
+    if (Number.isFinite(n) && n >= minLimit) return Math.floor(n);
+    return Math.max(minLimit, Number(DEFAULTS.interval_free));
+  }
+  const plan = planOrEntitlements;
   try {
     const entitlements = await getPlanDefinition(plan || 'free');
     const n = Number(entitlements?.monitorIntervalMin);

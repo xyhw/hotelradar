@@ -3,7 +3,9 @@ import Joi from 'joi';
 import { authenticate } from '../middleware/auth.mjs';
 import MonitorList from '../models/MonitorList.mjs';
 import ScrapeRecord from '../models/ScrapeRecord.mjs';
-import { persistLocalCtripScrape } from '../services/scrapeService.mjs';
+import ScrapeJob from '../models/ScrapeJob.mjs';
+import { persistLocalCtripScrape, spawnFuture7dJob, spawnCompetitorJob } from '../services/scrapeService.mjs';
+import { normalizeProviderContext } from '../services/providerCatalog.mjs';
 import { parseRoomListResponse } from '../lib/ctrip-browser.mjs';
 
 const payloadSchema = Joi.object({
@@ -37,6 +39,7 @@ export function createDesktopCtripRouter({ deps = {} } = {}) {
   const router = Router();
   const monitorModel = deps.monitorModel || MonitorList;
   const recordModel = deps.recordModel || ScrapeRecord;
+  const jobModel = deps.jobModel || ScrapeJob;
   const persist = deps.persist || persistLocalCtripScrape;
   const auth = deps.authenticate || authenticate;
 
@@ -57,6 +60,11 @@ export function createDesktopCtripRouter({ deps = {} } = {}) {
       } else if (!payload.rooms?.length) {
         return res.status(400).json({ error: '未识别到有效房型价格' });
       }
+      // 兜底：所有房型价格都 <=0（未登录/价格被隐藏）→ 视为登录墙，拒绝落库 0 价记录。
+      const anyPositive = (payload.rooms || []).some((r) => (r.rates || []).some((rt) => Number(rt.price) > 0));
+      if (!anyPositive) {
+        return res.status(409).json({ error: '携程价格需要登录，请在携程浏览器登录后重试', code: 'CTRIP_LOGIN_WALL' });
+      }
       const hotel = await monitorModel.findOne({ userId: req.user._id, providerId: 'ctrip', providerHotelId: payload.hotelId }).lean();
       if (!hotel) return res.status(409).json({ error: '请先将当前携程酒店加入我的酒店', code: 'HOTEL_NOT_MONITORED' });
       const idempotencyKey = `${req.user._id}:${payload.idempotencyKey}`;
@@ -73,6 +81,111 @@ export function createDesktopCtripRouter({ deps = {} } = {}) {
       res.status(201).json({ ok: true, duplicate: false, recordId: saved._id, summary: { roomCount: saved.rooms.length, minPrice: saved.minPrice, checkIn: saved.checkIn } });
     } catch (err) { next(err); }
   });
+
+  // ---------------------------------------------------------------------------
+  // 桌面端认领/回写（ctrip 作为“第四采集源”：云端调度入队，云端消费者跳过，本地执行）
+  // ---------------------------------------------------------------------------
+
+  // POST /api/desktop/ctrip/jobs/claim —— 原子认领该用户一条 queued 的 ctrip job → running
+  router.post('/jobs/claim', auth, async (req, res, next) => {
+    try {
+      const job = await jobModel.findOneAndUpdate(
+        { userId: req.user._id, providerId: 'ctrip', status: 'queued' },
+        { $set: { status: 'running', startedAt: new Date(), errorMessage: '', errorCode: '', errorLayer: '' } },
+        { sort: { priority: -1, queuedAt: 1 }, new: true },
+      );
+      const j = typeof job?.then === 'function' ? await job : job;
+      if (!j) return res.json({ ok: true, job: null });
+      const ctx = normalizeProviderContext(j);
+      res.json({
+        ok: true,
+        job: {
+          jobId: j._id,
+          hotelId: j.hotelId,
+          providerHotelId: ctx.providerHotelId,
+          hotelName: j.hotelName,
+          checkIn: j.checkIn,
+          checkOut: j.checkOut,
+          source: j.source,
+        },
+      });
+    } catch (err) { next(err); }
+  });
+
+  // POST /api/desktop/ctrip/jobs/:id/complete —— 回写采集结果，落库 + 置 success + 派生（与云端主采一致）
+  router.post('/jobs/:id/complete', auth, async (req, res, next) => {
+    try {
+      const job = await jobModel.findOne({ _id: req.params.id, userId: req.user._id, providerId: 'ctrip' }).lean();
+      if (!job) return res.status(404).json({ error: '任务不存在', code: 'JOB_NOT_FOUND' });
+      const { error, value: payload } = payloadSchema.validate(req.body, { abortEarly: false, stripUnknown: true });
+      if (error) return res.status(400).json({ error: '本地采集数据格式无效', details: error.details.map((item) => item.message) });
+      if (payload.checkOut <= payload.checkIn) return res.status(400).json({ error: '离店日期必须晚于入住日期' });
+      if (payload.roomList) {
+        const parsed = parseRoomListResponse(payload.roomList);
+        if (!parsed.ok || !parsed.rooms.length) return res.status(400).json({ error: '未读取到有效房态，请刷新酒店详情页' });
+        if (parsed.loginWall) {
+          await jobModel.updateOne({ _id: job._id }, { $set: { status: 'failed', finishedAt: new Date(), errorCode: 'CTRIP_LOGIN_WALL', errorLayer: 'CTRIP', errorMessage: '携程价格需要登录' } });
+          return res.status(409).json({ error: '携程价格需要登录，请重新登录携程', code: 'CTRIP_LOGIN_WALL' });
+        }
+        payload.rooms = parsed.rooms;
+      } else if (!payload.rooms?.length) {
+        return res.status(400).json({ error: '未识别到有效房型价格' });
+      }
+      const hotel = await monitorModel.findOne({ userId: req.user._id, providerId: 'ctrip', providerHotelId: payload.hotelId }).lean();
+      if (!hotel) {
+        await jobModel.updateOne({ _id: job._id }, { $set: { status: 'failed', finishedAt: new Date(), errorCode: 'HOTEL_NOT_MONITORED', errorMessage: '酒店未加入监控' } });
+        return res.status(409).json({ error: '请先将当前携程酒店加入我的酒店', code: 'HOTEL_NOT_MONITORED' });
+      }
+      const idempotencyKey = `${req.user._id}:${payload.idempotencyKey}`;
+      const existing = await recordModel.findOne({ userId: req.user._id, 'localClient.idempotencyKey': idempotencyKey }).lean();
+      const saved = existing || await persist({
+        user: req.user,
+        hotel,
+        payload: {
+          ...payload,
+          localClient: { idempotencyKey, clientInstanceId: payload.clientInstanceId, clientVersion: payload.clientVersion, parserVersion: payload.parserVersion },
+        },
+      });
+      const finishedAt = new Date();
+      await jobModel.updateOne({ _id: job._id }, {
+        $set: {
+          status: 'success',
+          finishedAt,
+          scrapeRecordId: saved._id,
+          channelUsed: 'DESKTOP_LOCAL',
+          channelChain: ['DESKTOP_LOCAL'],
+          errorMessage: '', errorCode: '', errorLayer: '',
+        },
+      });
+      // 派生：竞争圈补采 + 未来7天（与云端主采成功后一致，保证三源同构）
+      try {
+        await spawnCompetitorJob(job, req.user, hotel, saved);
+        await spawnFuture7dJob(job, req.user, hotel, [saved]);
+      } catch (e) {
+        console.error('[desktop-ctrip] 派生任务失败:', e?.message || e);
+      }
+      res.json({ ok: true, duplicate: !!existing, recordId: saved._id, summary: { roomCount: saved.rooms?.length || 0, minPrice: saved.minPrice, checkIn: saved.checkIn } });
+    } catch (err) { next(err); }
+  });
+
+  // POST /api/desktop/ctrip/jobs/:id/fail —— 采集失败回写
+  router.post('/jobs/:id/fail', auth, async (req, res, next) => {
+    try {
+      const { errorCode = 'SCRAPE_FAILED', errorLayer = 'DESKTOP', errorMessage = '' } = req.body || {};
+      const job = await jobModel.findOne({ _id: req.params.id, userId: req.user._id, providerId: 'ctrip' }).lean();
+      if (!job) return res.status(404).json({ error: '任务不存在', code: 'JOB_NOT_FOUND' });
+      await jobModel.updateOne({ _id: job._id }, {
+        $set: {
+          status: 'failed', finishedAt: new Date(),
+          errorCode: String(errorCode).slice(0, 40),
+          errorLayer: String(errorLayer).slice(0, 20),
+          errorMessage: String(errorMessage).slice(0, 500),
+        },
+      });
+      res.json({ ok: true });
+    } catch (err) { next(err); }
+  });
+
   return router;
 }
 

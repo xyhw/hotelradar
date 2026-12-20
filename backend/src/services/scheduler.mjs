@@ -5,6 +5,7 @@ import MonitorList from '../models/MonitorList.mjs';
 import ScrapeRecord from '../models/ScrapeRecord.mjs';
 import { triggerScrape, triggerSharedScrape } from './scrapeService.mjs';
 import { checkScrapeWindowAsync, getScrapeIntervalMinAsync } from '../utils/scheduleHelper.mjs';
+import { getUserEntitlements } from './entitlements.mjs';
 import dayjs from 'dayjs';
 import SystemConfig from '../models/SystemConfig.mjs';
 import ScrapeJob from '../models/ScrapeJob.mjs';
@@ -284,7 +285,15 @@ export async function runScheduledScrapeOnce() {
   const globalDueMap = new Map();
 
   for (const user of users) {
-    const intervalMs = (await getScrapeIntervalMinAsync(user.plan)) * 60 * 1000;
+    // 统一套餐口径：一律经 getUserEntitlements（内部 resolveActivePlan：过期付费档按 free 结算）。
+    // 间隔/窗口/配额/能力都从这同一份权益派生，保证全系统一致。
+    const entitlements = await getUserEntitlements(user);
+    const intervalMs = (await getScrapeIntervalMinAsync(entitlements)) * 60 * 1000;
+    // 采集窗口按该用户套餐（A 方案：三档默认相同，可后台按档覆盖）；窗口内本轮跳过该用户。
+    if (!await checkScrapeWindowAsync(entitlements)) {
+      console.log(`[scheduler] 用户 ${user._id}（${entitlements.code}）处于停采窗口，跳过`);
+      continue;
+    }
     const hotels = await MonitorList.find({ userId: user._id, isActive: true }).lean();
     const prodHotels = hotels.filter((h) => !isTestHotel(h));
     const skippedTestHotels = hotels.length - prodHotels.length;
@@ -293,33 +302,9 @@ export async function runScheduledScrapeOnce() {
     }
     if (!prodHotels.length) continue;
 
-    // P1-e 入队会话门：携程酒店仅在该用户会话 active 时入队（expired/rebinding 跳过 = 暂停语义，
-    // 重绑成功后自动恢复；manual/monitor_add 不走此判定，用户显式操作照常）
-    let ctripSessionActive = true;
-    if (prodHotels.some((h) => isCtripHotelId(h.hotelId))) {
-      const sessionRow = await CtripSession.findOne({ userId: user._id }).lean().catch(() => null);
-      ctripSessionActive = isCtripSessionActive(sessionRow);
-      if (!ctripSessionActive) {
-        console.log(`[scheduler] 用户 ${user._id} 携程会话非 active，本轮跳过携程酒店入队`);
-        // 超期提醒（2026-11-05 方案 A）：距上次失效通知超过 7 天 → 重新触发登录检查，
-        // 避免调度门把「探出失效→通知」链路挡死后用户永远不知道要重新扫码。
-        const firstCtripHotel = prodHotels.find((h) => isCtripHotelId(h.hotelId));
-        if (firstCtripHotel && shouldRemindCtripExpired(sessionRow, now)) {
-          console.log(`[scheduler] 用户 ${user._id} 携程失效超期，重新触发登录提醒`);
-          import('./ctripSessionService.mjs')
-            .then((m) => m.handleCtripLoginExpired({
-              userId: String(user._id),
-              hotelId: firstCtripHotel.hotelId,
-              code: 'CTRIP_LOGIN_WALL',
-            }))
-            .then((r) => {
-              if (r?.ok) console.log(`[scheduler] 携程失效提醒已发送 用户=${user._id} action=${r.rebind || r.skipped || 'ok'}`);
-              else console.warn(`[scheduler] 携程失效提醒未发出 用户=${user._id}: ${r?.error || r?.skipped || 'unknown'}`);
-            })
-            .catch((e) => console.error('[scheduler] 携程失效提醒异常:', e?.message || e));
-        }
-      }
-    }
+    // 携程（第四源）改由「桌面端本地执行」：云端不再依赖云 CtripSession 做入队门控，
+    // 到期即入队（queued），由桌面端认领执行；登录失效由桌面端上报（CTRIP_LOGIN_WALL）并提示重登。
+    const ctripSessionActive = true;
 
     const hotelIds = prodHotels.map(h => h.hotelId);
     // 间隔推进基准用 servedAt（本次数据交付给该用户的时间），不是 scrapedAt（供应商真实抓取时间）。
@@ -348,19 +333,16 @@ export async function runScheduledScrapeOnce() {
     const due = prodHotels.filter(h => {
       // P1-d 失败退避门：退避期内不再入队（仅 scheduler 源；manual/monitor_add 不走此判定）
       if (isBackedOff(h, now)) { backedOffCount += 1; return false; }
-      // 云端携程采集已下线（改为桌面端本地采集）：默认不再为携程酒店入队。
-      // 设置 CLOUD_CTRIP_ENABLED=true 可回滚；锦江/华住不受影响。
-      if (isCtripHotelId(h.hotelId) && !CLOUD_CTRIP_ENABLED) return false;
-      // P1-e 入队会话门：携程酒店会话非 active → 跳过（暂停语义，重绑后自动恢复）
+      // 携程作为“第四采集源”：云端照常入队（providerId=ctrip），但云端消费者跳过、由桌面端认领执行
+      //（见 scrapeQueue 的 CLOUD_CTRIP_ENABLED 门）。因此这里不再拦截 ctrip 入队。
+      // P1-e 入队会话门：携程需登录态 active 才入队（否则桌面也采不了，避免空任务堆积）。
       if (!ctripScheduleGateOk(h.hotelId, ctripSessionActive)) return false;
       const key = `${user._id}_${h.hotelId}`;
       const memoryLast = lastScrapeMap.get(key) || 0;
       const persistedLast = persistedLastMap.get(String(h.hotelId)) || 0;
       const last = Math.max(memoryLast, persistedLast);
-      // T4：携程酒店独立复访间隔（4h+0~60min 抖动，单店 4-6 次/天）
-      if (isCtripHotelId(h.hotelId)) {
-        return now - last >= ctripRevisitDueGapMs();
-      }
+      // 三源统一间隔：锦江/华住/携程都用同一套餐间隔（含过期按 free 结算）。
+      // 携程仍受“云端不消费、由桌面认领执行”的额外门控（见下方 executor），但到期节奏与另两源一致。
       const safeInterval = Math.max(intervalMs, schedulerCfg.minRevisitMs);
       return now - last >= safeInterval;
     });
@@ -377,7 +359,7 @@ export async function runScheduledScrapeOnce() {
     });
 
     const batch = due.slice(0, schedulerCfg.batchLimit);
-    console.log(`[scheduler] 用户 ${user._id}（${user.plan}）本轮待触发 ${batch.length}/${due.length} 家酒店采集`);
+    console.log(`[scheduler] 用户 ${user._id}（${entitlements.code}）本轮待触发 ${batch.length}/${due.length} 家酒店采集`);
 
     for (const hotel of batch) {
       const dedupeKey = `${hotel.hotelId}__${dayjs().format('YYYY-MM-DD')}`;

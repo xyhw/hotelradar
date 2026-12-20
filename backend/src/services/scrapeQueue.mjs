@@ -36,6 +36,19 @@ const _completionWaiters = new Map();
 // 按「领取时刻」而非完成时刻：领取前检查，不足则本轮不领，下轮轮询再试。
 // 模块态记录上次 ctrip job 领取时刻；单进程（PM2 fork）语义下等价于全局。
 let _ctripLastStartedAt = 0;
+
+// 安全计算毫秒差值（用于 durationMs / scrapeDurationMs 等 INTEGER 列）：
+// 参数可能是 Date / ISO 字符串 / epoch 数字 / null。任一缺失或非法 → null，
+// 且结果夹到 [0, 2^31-1]，避免把绝对时间戳或越界值写进 PG 的 INTEGER 列。
+function safeDurationMs(finishedAt, startedLike) {
+  if (startedLike == null) return null;
+  const end = finishedAt instanceof Date ? finishedAt.getTime() : new Date(finishedAt).getTime();
+  const start = startedLike instanceof Date ? startedLike.getTime() : new Date(startedLike).getTime();
+  if (!Number.isFinite(end) || !Number.isFinite(start)) return null;
+  const diff = end - start;
+  if (diff < 0) return 0;
+  return Math.min(Math.round(diff), 2147483647);
+}
 export const CTRIP_MIN_SCRAPE_INTERVAL_MS = Math.max(
   0,
   Number(process.env.SCRAPE_QUEUE_CTRIP_MIN_INTERVAL_MS || process.env.CTRIP_MIN_SCRAPE_INTERVAL_MS || 2 * 60_000),
@@ -88,6 +101,9 @@ export async function enqueueScrapeJob(payload) {
     jobType: 'main',
     providerId: '',
     priority: 0,
+    // PG 适配层不套用 Mongoose schema 默认值，显式写入入队时间，
+    // 否则 queued_at 为 NULL，后续 durationMs = finishedAt - null 会变成 epoch 毫秒(>2^31) 撑爆 INTEGER。
+    queuedAt: new Date(),
     ...payload,
   });
   // 立即触发一次轮询，减少等待
@@ -387,8 +403,8 @@ async function _markDerivedJobSuccess(job) {
   await ScrapeJob.findByIdAndUpdate(job._id, {
     status: 'success',
     finishedAt,
-    durationMs: finishedAt - new Date(job.queuedAt),
-    scrapeDurationMs: job.startedAt ? finishedAt - new Date(job.startedAt) : null,
+    durationMs: safeDurationMs(finishedAt, job.queuedAt),
+    scrapeDurationMs: safeDurationMs(finishedAt, job.startedAt),
     errorMessage: '',
     errorCode: '',
     errorLayer: '',
@@ -407,7 +423,7 @@ async function _markJobFailed(job, err) {
   await ScrapeJob.findByIdAndUpdate(job._id, {
     status: 'failed',
     finishedAt: new Date(),
-    scrapeDurationMs: job.startedAt ? Date.now() - new Date(job.startedAt) : null,
+    scrapeDurationMs: safeDurationMs(new Date(), job.startedAt),
     errorMessage,
     errorCode,
     errorLayer,

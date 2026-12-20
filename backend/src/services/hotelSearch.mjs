@@ -95,11 +95,22 @@ export async function searchHotels(keyword, city = '上海', options = {}) {
   const providerIds = options.providerId ? [String(options.providerId).trim()] : options.providerIds;
   const providers = getActiveProviders(providerIds);
   const errors = [];
+  const failures = [];
   const rows = [];
   const metas = [];
 
+  // 云端携程采集已下线（改为桌面端本地采集）。
+  // 携程 provider 依赖服务器端浏览器，未下线时会长时间挂起而非抛错，
+  // 这里直接短路返回明确提示，避免用户看到无限转圈。
+  const cloudCtripEnabled =
+    String(process.env.CLOUD_CTRIP_ENABLED || 'false').toLowerCase() === 'true';
+
   for (const provider of providers) {
     if (typeof provider?.searchHotels !== 'function') continue;
+    if (provider.id === 'ctrip' && !cloudCtripEnabled) {
+      errors.push('[ctrip] 云端携程采集已停用，请在桌面版「本地携程采集」中直接搜索酒店');
+      continue;
+    }
     try {
       const result = await provider.searchHotels(keyword, city, options);
       const normalized = normalizeProviderSearchResult(result, provider.id);
@@ -109,17 +120,21 @@ export async function searchHotels(keyword, city = '上海', options = {}) {
       }
     } catch (error) {
       errors.push(`[${provider.id}] ${error.message}`);
+      failures.push(`${provider.id}: ${error.message}`);
     }
   }
 
-  if (errors.length) {
-    console.error(`[hotelSearch] searchHotels failed across providers: ${errors.join(' | ')}`);
+  // 只对真实异常打 stderr；“云端携程已停用”属于预期提示（随 errors 返回给前端），
+  // 不重复刷日志。
+  if (failures.length) {
+    console.error(`[hotelSearch] searchHotels failed across providers: ${failures.join(' | ')}`);
   }
 
   return {
     rows: dedupeRows(rows),
     meta: metas[0] || null,
     metas,
+    errors,
   };
 }
 

@@ -86,7 +86,7 @@ describe('parseRoomListResponse 正常解析', () => {
     assert.equal(r1.roomType, '尚美中式大床房（新风系统+深睡床品+零压床垫）');
     assert.equal(r1.area, '26–35平方米');
     assert.equal(r1.bedType, '1张1.8米大床');
-    assert.equal(r1.maxRoom, 9999);
+    assert.equal(r1.maxRoom, null); // 9999 为平台哨兵值 → 未知(null)，不再透出
     // 同一物理房型的两个售卖方案聚合成 rates 数组
     assert.equal(r1.rates.length, 2);
     assert.equal(r1.rates[0].price, 199);
@@ -178,10 +178,13 @@ describe('parseRoomListResponse 登录门禁与售罄', () => {
 });
 
 describe('deriveRoomStock / deriveRoomPrice / deriveRatePlanName', () => {
-  it('库存：售罄→0，9999 透出，缺失→0', () => {
+  it('库存：售罄→0，平台哨兵值(9999等)→未知(null)，真实余量透出，缺失→0', () => {
     assert.equal(deriveRoomStock({ isFullRoom: true, remainRoomQuantity: 9999 }), 0);
     assert.equal(deriveRoomStock({ buttonText: '已订完', remainRoomQuantity: 5 }), 0);
-    assert.equal(deriveRoomStock({ remainRoomQuantity: 9999 }), 9999);
+    // 平台“不限量占位”哨兵值 → 未知(null)，不得当成真实库存（否则误判“库存充足”）
+    assert.equal(deriveRoomStock({ remainRoomQuantity: 9999 }), null);
+    assert.equal(deriveRoomStock({ remainRoomQuantity: 99999 }), null);
+    assert.equal(deriveRoomStock({ remainRoomQuantity: 99990 }), null);
     assert.equal(deriveRoomStock({ remainRoomQuantity: 3 }), 3);
     assert.equal(deriveRoomStock({}), 0);
   });

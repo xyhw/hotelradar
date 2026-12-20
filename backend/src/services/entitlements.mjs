@@ -4,6 +4,15 @@ import SystemConfig from '../models/SystemConfig.mjs';
 // api 档已删除（生产 0 用户）。设计文档：docs/superpowers/specs/2026-10-08-plan-redesign-design.md
 export const PLAN_CODES = ['free', 'pro', 'enterprise'];
 
+// 采集停采窗口默认口径（三档相同）：夜间 02-06 + 上午 08-12（start===end 视为该窗口禁用）。
+// 放进套餐定义，使“窗口”与“间隔/配额”同源；将来若要分档差异化，仅需改这里对应档的值。
+const DEFAULT_SCRAPE_WINDOW = {
+  scrapeWindowStart: 2,
+  scrapeWindowEnd: 6,
+  scrapeWindow2Start: 8,
+  scrapeWindow2End: 12,
+};
+
 export const DEFAULT_PLAN_DEFINITIONS = [
   {
     code: 'free',
@@ -14,6 +23,7 @@ export const DEFAULT_PLAN_DEFINITIONS = [
     hotelLimit: 1,
     monitorIntervalMin: 60,
     instantScrapeDailyLimit: 5,
+    ...DEFAULT_SCRAPE_WINDOW,
     aiAdviceMonthlyLimit: 5,
     competitorLimit: 3,
     competitorCrossBrandEnabled: false,
@@ -37,6 +47,7 @@ export const DEFAULT_PLAN_DEFINITIONS = [
     hotelLimit: 3,
     monitorIntervalMin: 30,
     instantScrapeDailyLimit: 50,
+    ...DEFAULT_SCRAPE_WINDOW,
     aiAdviceMonthlyLimit: 150,
     competitorLimit: 5,
     competitorCrossBrandEnabled: true,
@@ -60,6 +71,7 @@ export const DEFAULT_PLAN_DEFINITIONS = [
     hotelLimit: 20,
     monitorIntervalMin: 20,
     instantScrapeDailyLimit: 200,
+    ...DEFAULT_SCRAPE_WINDOW,
     aiAdviceMonthlyLimit: 900,
     competitorLimit: 10,
     competitorCrossBrandEnabled: true,
@@ -98,6 +110,11 @@ export function mergePlanDefinition(base, saved = {}, minLimit = 15) {
     hotelLimit: Number.isFinite(Number(saved?.hotelLimit)) ? Math.max(1, Math.floor(Number(saved.hotelLimit))) : base.hotelLimit,
     monitorIntervalMin,
     instantScrapeDailyLimit: Number.isFinite(Number(saved?.instantScrapeDailyLimit)) ? Math.max(0, Math.floor(Number(saved.instantScrapeDailyLimit))) : base.instantScrapeDailyLimit,
+    // 采集停采窗口（三档默认相同，可被后台按档覆盖；start===end 视为禁用该窗口）
+    scrapeWindowStart: Number.isFinite(Number(saved?.scrapeWindowStart)) ? Math.max(0, Math.floor(Number(saved.scrapeWindowStart))) : base.scrapeWindowStart,
+    scrapeWindowEnd: Number.isFinite(Number(saved?.scrapeWindowEnd)) ? Math.max(0, Math.floor(Number(saved.scrapeWindowEnd))) : base.scrapeWindowEnd,
+    scrapeWindow2Start: Number.isFinite(Number(saved?.scrapeWindow2Start)) ? Math.max(0, Math.floor(Number(saved.scrapeWindow2Start))) : base.scrapeWindow2Start,
+    scrapeWindow2End: Number.isFinite(Number(saved?.scrapeWindow2End)) ? Math.max(0, Math.floor(Number(saved.scrapeWindow2End))) : base.scrapeWindow2End,
     aiAdviceMonthlyLimit: Number.isFinite(Number(saved?.aiAdviceMonthlyLimit)) ? Math.max(0, Math.floor(Number(saved.aiAdviceMonthlyLimit))) : base.aiAdviceMonthlyLimit,
     competitorLimit: Number.isFinite(Number(saved?.competitorLimit)) && Number(saved.competitorLimit) >= 1 ? Math.floor(Number(saved.competitorLimit)) : base.competitorLimit,
     competitorCrossBrandEnabled: saved?.competitorCrossBrandEnabled === undefined ? base.competitorCrossBrandEnabled : saved.competitorCrossBrandEnabled === true,
