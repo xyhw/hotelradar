@@ -1,4 +1,11 @@
-export const isDesktopApp = () => __HOTELRADAR_DESKTOP__
+// 判定“是否运行在桌面客户端”。
+// 主来源是构建期注入的 __HOTELRADAR_DESKTOP__，但为避免“构建时漏设 TAURI_ENV_PLATFORM 导致
+// 桌面 App 静默退化成手机版（导航栏消失、出现底部 tabbar）”，这里加运行时兜底：
+// Tauri 会在窗口注入 window.__TAURI_INTERNALS__，存在即表示运行在桌面壳内。
+export const isDesktopApp = () =>
+  __HOTELRADAR_DESKTOP__ || typeof window !== 'undefined' && !!(window as any).__TAURI_INTERNALS__
+// 桌面客户端固定的云端 API 地址（构建期注入，见 vite.config.ts）
+export const cloudApiBase = () => __HR_CLOUD_API__
 
 export async function openCtripBrowser(): Promise<void> {
   if (!isDesktopApp()) return
@@ -6,10 +13,23 @@ export async function openCtripBrowser(): Promise<void> {
   await invoke('open_ctrip_browser')
 }
 
+// 打开/复用携程窗口并导航到指定酒店详情页
+export async function openCtripDetail(url: string): Promise<void> {
+  if (!isDesktopApp()) return
+  const { invoke } = await import('@tauri-apps/api/core')
+  await invoke('open_ctrip_detail', { url })
+}
+
 export async function saveUploadSettings(apiBase: string, token: string, userId = ''): Promise<void> {
   if (!isDesktopApp()) return
   const { invoke } = await import('@tauri-apps/api/core')
   await invoke('save_upload_settings', { settings: { apiBase, token, userId: userId || null } })
+}
+
+export async function clearUploadSettingsToken(): Promise<void> {
+  if (!isDesktopApp()) return
+  const { invoke } = await import('@tauri-apps/api/core')
+  await invoke('clear_upload_settings_token')
 }
 
 export type OutboxStats = { pending: number; failed: number; synced: number }

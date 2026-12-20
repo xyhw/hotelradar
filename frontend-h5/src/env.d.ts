@@ -8,3 +8,4 @@ declare module '*.vue' {
 }
 
 declare const __HOTELRADAR_DESKTOP__: boolean
+declare const __HR_CLOUD_API__: string

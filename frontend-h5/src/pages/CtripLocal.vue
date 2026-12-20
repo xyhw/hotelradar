@@ -13,11 +13,11 @@
         <span class="browser-icon" aria-hidden="true">↗</span>
         <span><strong>{{ opening ? '正在打开…' : '打开携程浏览器' }}</strong><small>登录、搜索酒店，浏览酒店详情</small></span>
       </button>
-      <div v-else class="mobile-notice">请使用 Windows 桌面软件执行携程本地采集；你仍可在手机端查看已同步的酒店数据。</div>
-      <form v-if="desktop" class="settings-form" @submit.prevent="saveSettings">
-        <label>HotelRadar 云端 API 地址<input v-model.trim="apiBase" placeholder="https://你的服务器地址" required /></label>
-        <button type="submit" :disabled="saving">{{ saving ? '保存中…' : '保存云端连接' }}</button>
+      <form v-if="desktop" class="settings-form" @submit.prevent="addCtripHotel">
+        <label>添加携程酒店（粘贴携程酒店详情页链接或酒店 ID）<input v-model.trim="ctripLink" placeholder="https://hotels.ctrip.com/hotels/123456.html 或 123456" /></label>
+        <button type="submit" :disabled="addingCtrip">{{ addingCtrip ? '添加中…' : '添加并打开' }}</button>
       </form>
+      <div v-else class="mobile-notice">请使用 Windows 桌面软件执行携程本地采集；你仍可在手机端查看已同步的酒店数据。</div>
     </section>
 
     <section v-if="desktop" class="sync-card">
@@ -94,23 +94,26 @@
 
 <script setup lang="ts">
 import { reactive, ref, onMounted, onUnmounted } from 'vue'
-import { isDesktopApp, openCtripBrowser, saveUploadSettings, outboxStats, syncOutbox, localCollections, localCollectionDetail, clearSyncedCollections, retryFailedCollections, type LocalCollection, type LocalCollectionDetail } from '../services/desktop'
+import { isDesktopApp, cloudApiBase, openCtripBrowser, openCtripDetail, saveUploadSettings, outboxStats, syncOutbox, localCollections, localCollectionDetail, clearSyncedCollections, retryFailedCollections, type LocalCollection, type LocalCollectionDetail } from '../services/desktop'
+import { addMonitor } from '../services/hotels'
 import { getStoredAuthToken, getStoredUserId, saveUserId } from '../../../shared/authToken.mjs'
 import http from '../services/http'
 
 const desktop = isDesktopApp()
 const opening = ref(false)
 const error = ref('')
-const saving = ref(false)
 const syncing = ref(false)
 const syncMsg = ref('')
-const apiBase = ref(http.defaults.baseURL || 'http://127.0.0.1:3000')
+// 桌面客户端固定云端地址（构建期注入；用户不可改）
+const apiBase = cloudApiBase()
 const stats = reactive({ pending: 0, failed: 0, synced: 0, lastSyncText: '尚未同步' })
 const records = ref<LocalCollection[]>([])
 const detailVisible = ref(false)
 const detail = ref<any>(null)
 const detailRooms = ref<any[]>([])
 const notice = ref('')
+const ctripLink = ref('')
+const addingCtrip = ref(false)
 let timer: any = null
 
 function showNotice(msg: string) {
@@ -192,19 +195,45 @@ async function openBrowser() {
   opening.value = true
   error.value = ''
   try {
-    await saveUploadSettings(apiBase.value, getStoredAuthToken() || '', await ensureUserId())
-    localStorage.setItem('desktopApiBase', apiBase.value)
+    await saveUploadSettings(apiBase, getStoredAuthToken() || '', await ensureUserId())
     await openCtripBrowser()
-  } catch (cause) { error.value = cause instanceof Error ? cause.message : '打开失败，请检查云端地址和 HotelRadar 登录状态' } finally { opening.value = false }
+  } catch (cause) { error.value = cause instanceof Error ? cause.message : '打开失败，请检查 HotelRadar 登录状态' } finally { opening.value = false }
 }
 
-async function saveSettings() {
-  saving.value = true
+// 从“携程详情页链接或纯 ID”中解析 hotelId
+function parseCtripHotelId(input: string): string {
+  const s = String(input || '').trim()
+  if (!s) return ''
+  if (/^\d+$/.test(s)) return s
+  const m = s.match(/hotels?\/(\d+)\.html/) || s.match(/hotels?\/(\d+)/) || s.match(/hotelId=(\d+)/i)
+  return m ? m[1] : ''
+}
+
+// 添加携程酒店：解析 ID → 加入我的酒店 → 打开携程窗口并导航到该店详情页
+async function addCtripHotel() {
+  if (addingCtrip.value) return
   error.value = ''
+  const hotelId = parseCtripHotelId(ctripLink.value)
+  if (!hotelId) { error.value = '请输入携程酒店详情页链接或酒店 ID'; return }
+  addingCtrip.value = true
   try {
-    await saveUploadSettings(apiBase.value, getStoredAuthToken() || '', await ensureUserId())
-    localStorage.setItem('desktopApiBase', apiBase.value)
-  } catch (cause) { error.value = cause instanceof Error ? cause.message : String(cause) } finally { saving.value = false }
+    await saveUploadSettings(apiBase, getStoredAuthToken() || '', await ensureUserId())
+    const res = await addMonitor({
+      providerId: 'ctrip',
+      providerHotelId: hotelId,
+      name: `携程酒店 ${hotelId}`,
+      detailUrl: `https://hotels.ctrip.com/hotels/${hotelId}.html`,
+    })
+    if (!res?.ok && !res?.item) throw new Error('添加失败')
+    showNotice(`已添加携程酒店 ${hotelId}，正在打开携程…`)
+    ctripLink.value = ''
+    await openCtripDetail(`https://hotels.ctrip.com/hotels/${hotelId}.html`)
+  } catch (cause) {
+    const msg = cause instanceof Error ? cause.message : (cause as any)?.payload?.error || String(cause)
+    error.value = msg
+  } finally {
+    addingCtrip.value = false
+  }
 }
 
 onMounted(() => {

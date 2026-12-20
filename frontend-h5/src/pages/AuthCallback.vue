@@ -75,6 +75,14 @@ async function init() {
         const me = await http.get('/api/auth/me')
         saveUserId(me.data?._id || me.data?.id || '')
       } catch {}
+      // 桌面端：把“固定云端地址 + token + userId”写入 Tauri 侧，供后台同步/调度使用
+      if (__HOTELRADAR_DESKTOP__ || (window as any).__TAURI_INTERNALS__) {
+        try {
+          const { cloudApiBase, saveUploadSettings } = await import('../services/desktop')
+          const { getStoredAuthToken, getStoredUserId } = await import('../../../shared/authToken.mjs')
+          await saveUploadSettings(cloudApiBase(), getStoredAuthToken(), getStoredUserId())
+        } catch {}
+      }
       showToast('登录成功')
       // 抹去浏览器地址栏的 token 参数
       if (typeof window !== 'undefined' && window.history?.replaceState) {

@@ -1,5 +1,6 @@
 import http from './http'
 import { getStoredAuthToken, saveAuthToken, clearAuthToken, saveUserId } from '../../../shared/authToken.mjs'
+import { isDesktopApp, cloudApiBase, saveUploadSettings, clearUploadSettingsToken, openCtripBrowser } from './desktop'
 
 export type LoginPayload = {
   username: string
@@ -23,8 +24,27 @@ function saveUser(user?: { _id?: string; id?: string }) {
   if (id) saveUserId(id)
 }
 
+// 桌面客户端：登录成功后把“固定云端地址 + token + userId”写入 Tauri 侧（upload-settings.json），
+// 供后台 outbox 同步与本地调度器使用。避免“登录了但后台仍用旧配置”。
+async function syncDesktopAuth(user?: { _id?: string; id?: string }) {
+  if (!isDesktopApp()) return
+  const token = getStoredAuthToken()
+  const userId = user?._id || user?.id || ''
+  if (!token) return
+  try {
+    await saveUploadSettings(cloudApiBase(), token, String(userId))
+    // 登录后自动打开携程浏览器首页（新用户可立即扫码登录携程；已登录则无副作用）
+    try { await openCtripBrowser() } catch {}
+  } catch (e) {
+    // 写 Rust 失败不阻断登录；页面会提示用户到“本地携程采集”页重新保存
+    console.warn('[desktop] 写入云端连接配置失败:', (e as any)?.message || e)
+  }
+}
+
 export function logout() {
   clearAuthToken()
+  // 桌面端：清空 Rust 侧 token，避免后台仍用旧 token 同步
+  if (isDesktopApp()) clearUploadSettingsToken().catch(() => {})
 }
 
 export async function login(payload: LoginPayload) {
@@ -32,6 +52,7 @@ export async function login(payload: LoginPayload) {
   const { token, user } = res.data || {}
   saveToken(token)
   saveUser(user)
+  await syncDesktopAuth(user)
   return user
 }
 
@@ -45,6 +66,7 @@ export async function register(payload: RegisterPayload) {
   const { token, user } = res.data || {}
   saveToken(token)
   saveUser(user)
+  await syncDesktopAuth(user)
   return user
 }
 

@@ -20,7 +20,6 @@
     </div>
 
     <div class="card auth-panel">
-      <van-field v-if="desktop" v-model="apiBase" label="云端地址" placeholder="http://127.0.0.1:3000" @blur="saveApiBase" />
       <van-tabs v-model:active="activeTab" shrink>
         <van-tab title="登录">
           <van-field v-model="loginForm.username" label="账号" placeholder="请输入用户名或邮箱" />
@@ -57,7 +56,6 @@ import { useRouter, useRoute } from 'vue-router'
 import { showToast } from 'vant'
 import { forgotPassword, login, register } from '../services/auth'
 import { normalizeRelativeRedirect } from '../../../shared/loginRedirect.mjs'
-import { isDesktopApp } from '../services/desktop'
 
 const router = useRouter()
 const route = useRoute()
@@ -70,9 +68,6 @@ const devResetUrl = ref('')
 const loadingLogin = ref(false)
 const loadingRegister = ref(false)
 const loadingForgot = ref(false)
-const desktop = isDesktopApp()
-const apiBase = ref(localStorage.getItem('desktopApiBase') || 'http://127.0.0.1:3000')
-function saveApiBase() { localStorage.setItem('desktopApiBase', apiBase.value.trim().replace(/\/$/, '')) }
 
 // 默认停在登录 tab；支持 /login?tab=register 直达注册
 const activeTab = ref(route.query.tab === 'register' ? 1 : 0)
@@ -85,7 +80,6 @@ const onLogin = async () => {
   if (!loginForm.username || !loginForm.password) return showToast('请输入账号和密码')
   loadingLogin.value = true
   try {
-    if (desktop) saveApiBase()
     await login({ username: loginForm.username, password: loginForm.password })
     showToast('登录成功')
     router.replace(nextPath())

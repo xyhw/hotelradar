@@ -15,6 +15,7 @@ export async function searchHotels(q: string, city?: string, providerId?: string
   return {
     results: Array.isArray(res.data?.results) ? res.data.results : [],
     meta: res.data?.meta as HotelSearchMeta | null,
+    errors: Array.isArray(res.data?.errors) ? (res.data.errors as string[]) : [],
   }
 }
 

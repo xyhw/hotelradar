@@ -52,6 +52,8 @@ const results = ref<any[]>([])
 const loading = ref(false)
 const monitoredIds = ref<Set<string>>(new Set())
 const searchMeta = ref<HotelSearchMeta | null>(null)
+// 各 provider 的失败原因（如云端携程已下线），用于在无结果时给出明确提示
+const searchErrors = ref<string[]>([])
 
 const keywordPlaceholder = computed(() => {
   if (providerId.value === 'huazhu') return '优先输入酒店全称，也支持商圈/地标'
@@ -87,15 +89,26 @@ function markResultsMonitored() {
 
 const doSearch = async () => {
   if (!providerId.value.trim()) return showToast('请先选择来源')
+  // 携程：云端搜索已下线，改由桌面端本地采集（跳转到本地携程采集页，在携程原页面搜索/添加）
+  if (providerId.value === 'ctrip') {
+    showToast('携程酒店请在本地携程采集中添加')
+    router.push('/ctrip-local')
+    return
+  }
   if (!q.value.trim()) return showToast('请输入关键词')
   if (!city.value.trim()) return showToast('请选择城市')
   loading.value = true
   searchMeta.value = null
+  searchErrors.value = []
   try {
     await loadMonitored()
     const response = await searchHotels(q.value.trim(), city.value.trim(), providerId.value)
     results.value = response.results
     searchMeta.value = response.meta
+    searchErrors.value = response.errors || []
+    if (!response.results.length && searchErrors.value.length) {
+      showToast(searchErrors.value[0].replace(/^\[\w+\]\s*/, ''))
+    }
     markResultsMonitored()
   } catch (e: any) {
     showToast(e.message || '搜索失败')

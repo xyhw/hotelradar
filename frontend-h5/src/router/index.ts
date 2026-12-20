@@ -47,14 +47,16 @@ const routes: RouteRecordRaw[] = [
   { path: '/:pathMatch(.*)*', redirect: '/' }
 ]
 
+// 桌面判定（含运行时兜底）：桌面 App 必须用 hash 路由（file:///app 内嵌场景 history 模式会失效）
+const DESKTOP = __HOTELRADAR_DESKTOP__ || (typeof window !== 'undefined' && !!(window as any).__TAURI_INTERNALS__)
 const router = createRouter({
-  history: __HOTELRADAR_DESKTOP__ ? createWebHashHistory() : createWebHistory(),
+  history: DESKTOP ? createWebHashHistory() : createWebHistory(),
   routes
 })
 
 router.beforeEach(async (to) => {
   // 桌面端：携程登录走本地采集，云端扫码绑定页重定向到本地采集
-  if (__HOTELRADAR_DESKTOP__ && to.path === '/ctrip-binding') {
+  if (DESKTOP && to.path === '/ctrip-binding') {
     return { path: '/ctrip-local' }
   }
   if (

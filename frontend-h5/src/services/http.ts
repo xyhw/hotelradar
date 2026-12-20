@@ -2,9 +2,14 @@ import axios from 'axios'
 import { buildLoginRedirectPath } from '../../../shared/loginRedirect.mjs'
 import { clearAuthToken, getStoredAuthToken } from '../../../shared/authToken.mjs'
 
+// 与 desktop.ts 一致的桌面判定（含运行时兜底），确保手工/异常构建下桌面 App 仍走桌面通道与固定云端地址。
+const DESKTOP = __HOTELRADAR_DESKTOP__ || (typeof window !== 'undefined' && !!(window as any).__TAURI_INTERNALS__)
+
 const http = axios.create({
-  baseURL: __HOTELRADAR_DESKTOP__
-    ? (localStorage.getItem('desktopApiBase') || 'http://127.0.0.1:3000')
+  baseURL: DESKTOP
+    // 桌面客户端固定指向云端 API（构建期注入），不再从 localStorage/127.0.0.1 回退，
+    // 避免“用户改了地址却仍同步到旧地址”的坑。
+    ? __HR_CLOUD_API__
     : (import.meta.env.VITE_API_BASE || '/'),
   timeout: 10000
 })
@@ -41,7 +46,7 @@ function bridgeError(raw: any): Error {
   return error
 }
 
-if (__HOTELRADAR_DESKTOP__) {
+if (DESKTOP) {
   http.defaults.adapter = async (config: any) => {
     const { invoke } = await import('@tauri-apps/api/core')
     const base = String(config.baseURL || '').replace(/\/$/, '')
