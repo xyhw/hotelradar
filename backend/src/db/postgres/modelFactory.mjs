@@ -48,6 +48,29 @@ export function createModel(table, opts = {}) {
   // 实例方法：Mongo 文档自带这些方法，PG 返回纯对象需一并挂上，
   // 否则业务代码调用 user.isPlanActive() 会抛 TypeError。
   const methods = opts.methods || {};
+  // 字段默认值（对齐 Mongoose schema 的 default）：create() 时对“未提供(undefined)”的字段
+  // 套用默认值。值可以是字面量，也可以是函数（函数在每次 create 时求值，如 Date.now）。
+  // 这样未显式设置 queuedAt 等字段时不会落 NULL，避免撞 NOT NULL / 把时间戳写进 INTEGER。
+  const defaults = opts.defaults || {};
+  // 惰性默认值加载器（异步，仅首次 create 时调用并缓存）：用于从同名 Mongoose 模型派生默认值，
+  // 避免 models.mjs 反向静态 import models/*（会与模型的 DB 驱动切换形成 ESM 循环依赖）。
+  const defaultsLoader = opts.defaultsLoader || null;
+  let _loadedDefaults = null;
+  const getDefaults = async () => {
+    if (_loadedDefaults) return _loadedDefaults;
+    let merged = { ...defaults };
+    if (defaultsLoader) {
+      try {
+        const extraDefaults = await defaultsLoader();
+        merged = { ...merged, ...(extraDefaults || {}) };
+      } catch (e) {
+        // 派生失败不应阻断写入（退化为纯列默认值）
+        console.error(`[pg-adapter] ${table} 默认值派生失败:`, e?.message || e);
+      }
+    }
+    _loadedDefaults = merged;
+    return merged;
+  };
 
   const strip = (doc, extra = []) => {
     if (!doc) return doc;
@@ -182,8 +205,9 @@ export function createModel(table, opts = {}) {
 
     /** 返回可链式对象，本身可 await（等价 Mongoose find） */
     find(filter = {}) {
-      const { sql, values } = buildWhere(filter);
       return lazy(async (o) => {
+        const jsonbSet = await getJsonbColumns(table);
+        const { sql, values } = buildWhere(filter, 1, jsonbSet);
         let s = `SELECT * FROM "${table}" WHERE ${sql}`;
         s += buildOrderBy(o.sort);
         if (o.limit) s += ` LIMIT ${Number(o.limit)}`;
@@ -195,14 +219,16 @@ export function createModel(table, opts = {}) {
 
     /** 显式取数组（部分旧代码直接 await find，chain 的 then 已兼容） */
     async findMany(filter = {}) {
-      const { sql, values } = buildWhere(filter);
+      const jsonbSet = await getJsonbColumns(table);
+      const { sql, values } = buildWhere(filter, 1, jsonbSet);
       const res = await query(`SELECT * FROM "${table}" WHERE ${sql}`, values);
       return materialize(res.rows);
     },
 
     findOne(filter = {}) {
-      const { sql, values } = buildWhere(filter);
       return lazy(async (o) => {
+        const jsonbSet = await getJsonbColumns(table);
+        const { sql, values } = buildWhere(filter, 1, jsonbSet);
         let s = `SELECT * FROM "${table}" WHERE ${sql}`;
         s += buildOrderBy(o.sort);
         s += ' LIMIT 1';
@@ -220,7 +246,8 @@ export function createModel(table, opts = {}) {
     },
 
     async findOneAndDelete(filter = {}) {
-      const { sql, values } = buildWhere(filter);
+      const jsonbSet = await getJsonbColumns(table);
+      const { sql, values } = buildWhere(filter, 1, jsonbSet);
       const res = await query(
         `DELETE FROM "${table}" WHERE ctid = (SELECT ctid FROM "${table}" WHERE ${sql} LIMIT 1) RETURNING *`,
         values,
@@ -233,13 +260,73 @@ export function createModel(table, opts = {}) {
     },
 
     async countDocuments(filter = {}) {
-      const { sql, values } = buildWhere(filter);
+      const jsonbSet = await getJsonbColumns(table);
+      const { sql, values } = buildWhere(filter, 1, jsonbSet);
       const res = await query(`SELECT count(*)::int AS c FROM "${table}" WHERE ${sql}`, values);
       return res.rows[0]?.c || 0;
     },
 
+    // 等价 mongoose Model.exists(filter)：命中返回 { _id }，否则 null。
+    async exists(filter = {}) {
+      const jsonbSet = await getJsonbColumns(table);
+      const { sql, values } = buildWhere(filter, 1, jsonbSet);
+      const res = await query(`SELECT _id FROM "${table}" WHERE ${sql} LIMIT 1`, values);
+      return res.rows.length ? { _id: res.rows[0]._id } : null;
+    },
+
+    // 最小可用 bulkWrite：支持 insertOne / updateOne(含 upsert) / updateMany / deleteOne / deleteMany / replaceOne。
+    // 逐条执行并汇总计数；未识别操作静默跳过（与 Mongo 容错语义接近）。
+    async bulkWrite(operations = [], _opts = {}) {
+      let matchedCount = 0, modifiedCount = 0, upsertedCount = 0, deletedCount = 0, insertedCount = 0;
+      for (const op of operations) {
+        if (op?.insertOne?.document) {
+          await model.create(op.insertOne.document);
+          insertedCount += 1;
+        } else if (op?.updateOne) {
+          const { filter = {}, update = {}, upsert = false } = op.updateOne;
+          const existed = await model.findOne(filter);
+          if (existed) {
+            const r = await model.updateOne(filter, update);
+            matchedCount += r.matchedCount || 0;
+            modifiedCount += r.modifiedCount || 0;
+          } else if (upsert) {
+            const merged = {
+              ...filter,
+              ...(update.$set || {}),
+              ...Object.fromEntries(Object.entries(update).filter(([k]) => !k.startsWith('$'))),
+            };
+            await model.create(merged);
+            upsertedCount += 1;
+          }
+        } else if (op?.updateMany) {
+          const r = await model.updateMany(op.updateMany.filter || {}, op.updateMany.update || {});
+          matchedCount += r.matchedCount || 0;
+          modifiedCount += r.modifiedCount || 0;
+        } else if (op?.replaceOne) {
+          const { filter = {}, replacement = {}, upsert = false } = op.replaceOne;
+          const existed = await model.findOne(filter);
+          if (existed) {
+            const r = await model.updateOne(filter, { $set: replacement });
+            matchedCount += r.matchedCount || 0;
+            modifiedCount += r.modifiedCount || 0;
+          } else if (upsert) {
+            await model.create({ ...filter, ...replacement });
+            upsertedCount += 1;
+          }
+        } else if (op?.deleteOne) {
+          const r = await model.deleteOne(op.deleteOne.filter || {});
+          deletedCount += r.deletedCount || 0;
+        } else if (op?.deleteMany) {
+          const r = await model.deleteMany(op.deleteMany.filter || {});
+          deletedCount += r.deletedCount || 0;
+        }
+      }
+      return { matchedCount, modifiedCount, upsertedCount, deletedCount, insertedCount };
+    },
+
     async distinct(field, filter = {}) {
-      const { sql, values } = buildWhere(filter);
+      const jsonbSet = await getJsonbColumns(table);
+      const { sql, values } = buildWhere(filter, 1, jsonbSet);
       const c = snake(field);
       const res = await query(
         `SELECT DISTINCT "${c}" AS v FROM "${table}" WHERE ${sql} AND "${c}" IS NOT NULL`,
@@ -250,6 +337,13 @@ export function createModel(table, opts = {}) {
 
     async create(doc) {
       const full = { ...doc };
+      // 套用 schema 默认值：仅对未提供(undefined)的键补默认值；显式传入的值（含 null）保持不变。
+      const effectiveDefaults = await getDefaults();
+      for (const [k, dv] of Object.entries(effectiveDefaults)) {
+        if (full[k] === undefined) {
+          full[k] = typeof dv === 'function' ? dv() : (dv && typeof dv === 'object' ? structuredClone(dv) : dv);
+        }
+      }
       if (!full._id) full._id = doc._id || newObjectId();
       const jsonbSet = await getJsonbColumns(table);
 
@@ -259,6 +353,10 @@ export function createModel(table, opts = {}) {
       let i = 2;
       for (const [k, v] of Object.entries(full)) {
         if (k === '_id') continue;
+        // 对齐 Mongo 语义：值为 undefined（未提供）时不写该列，让 PG 走列默认值；
+        // 否则 node-postgres 会把 undefined 序列化成 NULL，撞上 NOT NULL 约束。
+        // 显式 null 仍写入（与 Mongo save null 一致）。
+        if (v === undefined) continue;
         const column = snake(k);
         cols.push(`"${column}"`);
         params.push(castJsonb(column, v, jsonbSet));
@@ -282,7 +380,8 @@ export function createModel(table, opts = {}) {
     // 单语句 UPDATE ... RETURNING 原子，等价 Mongo findOneAndUpdate
     async findOneAndUpdate(filter = {}, update = {}, o = {}) {
       const { setSql, setParams, nextIndex } = await buildSet(update, table);
-      const { sql, values } = buildWhere(filter, nextIndex);
+      const jsonbSet = await getJsonbColumns(table);
+      const { sql, values } = buildWhere(filter, nextIndex, jsonbSet);
       const res = await query(
         `UPDATE "${table}" SET ${setSql} WHERE ctid = (
            SELECT ctid FROM "${table}" WHERE ${sql} LIMIT 1
@@ -303,20 +402,23 @@ export function createModel(table, opts = {}) {
 
     async updateOne(filter = {}, update = {}) {
       const { setSql, setParams, nextIndex } = await buildSet(update, table);
-      const { sql, values } = buildWhere(filter, nextIndex);
+      const jsonbSet = await getJsonbColumns(table);
+      const { sql, values } = buildWhere(filter, nextIndex, jsonbSet);
       const res = await query(`UPDATE "${table}" SET ${setSql} WHERE ${sql}`, [...setParams, ...values]);
       return { matchedCount: res.rowCount, modifiedCount: res.rowCount };
     },
 
     async updateMany(filter = {}, update = {}) {
       const { setSql, setParams, nextIndex } = await buildSet(update, table);
-      const { sql, values } = buildWhere(filter, nextIndex);
+      const jsonbSet = await getJsonbColumns(table);
+      const { sql, values } = buildWhere(filter, nextIndex, jsonbSet);
       const res = await query(`UPDATE "${table}" SET ${setSql} WHERE ${sql}`, [...setParams, ...values]);
       return { matchedCount: res.rowCount, modifiedCount: res.rowCount };
     },
 
     async deleteOne(filter = {}) {
-      const { sql, values } = buildWhere(filter);
+      const jsonbSet = await getJsonbColumns(table);
+      const { sql, values } = buildWhere(filter, 1, jsonbSet);
       const res = await query(
         `DELETE FROM "${table}" WHERE ctid = (SELECT ctid FROM "${table}" WHERE ${sql} LIMIT 1)`,
         values,
@@ -325,7 +427,8 @@ export function createModel(table, opts = {}) {
     },
 
     async deleteMany(filter = {}) {
-      const { sql, values } = buildWhere(filter);
+      const jsonbSet = await getJsonbColumns(table);
+      const { sql, values } = buildWhere(filter, 1, jsonbSet);
       const res = await query(`DELETE FROM "${table}" WHERE ${sql}`, values);
       return { deletedCount: res.rowCount };
     },
@@ -366,6 +469,8 @@ async function buildSet(update = {}, table) {
 
   const direct = Object.fromEntries(Object.entries(update).filter(([k]) => !k.startsWith('$')));
   for (const [k, v] of Object.entries({ ...direct, ...(update.$set || {}) })) {
+    // 对齐 Mongo：undefined（未提供）不 SET，避免被序列化成 NULL 覆盖列默认值/触发 NOT NULL。
+    if (v === undefined) continue;
     const column = snake(k);
     sets.push(`"${column}" = $${i}`);
     // JSONB 列的对象/数组必须先 JSON.stringify，否则 pg 报 invalid input syntax for type json

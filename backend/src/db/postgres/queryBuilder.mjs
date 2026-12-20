@@ -31,9 +31,12 @@ function needsNumeric(row) {
 
 /**
  * 把 Mongoose 过滤条件翻译为 WHERE 子句。
+ * @param {object} filter Mongoose 过滤条件
+ * @param {number} startIndex 参数起始序号
+ * @param {Set<string>|null} jsonbSet 该表的 jsonb 列名集合（蛇形），用于对 $in/标量 采用 jsonb 语义
  * @returns {{ sql: string, values: any[] }}
  */
-export function buildWhere(filter = {}, startIndex = 1) {
+export function buildWhere(filter = {}, startIndex = 1, jsonbSet = null) {
   const values = [];
   let idx = startIndex;
 
@@ -57,12 +60,25 @@ export function buildWhere(filter = {}, startIndex = 1) {
       // _id 直接对应主键；嵌套路径走 JSONB #>>
       const nested = key.includes('.');
       const column = key === '_id' ? '"_id"' : col(key);
+      const topJsonb = !nested && !!(jsonbSet && jsonbSet.has(toSnake(key)));
 
       if (raw !== null && typeof raw === 'object' && !Array.isArray(raw) && !(raw instanceof Date)) {
         for (const [op, val] of Object.entries(raw)) {
           switch (op) {
             case '$in':
               if (!Array.isArray(val) || !val.length) { parts.push('FALSE'); break; }
+              if (topJsonb) {
+                // JSONB 数组列：任一候选元素存在于数组即命中 → 用 @> 多个 [v] 数组包含，OR 组合。
+                // 避免 ::text[] 触发 invalid input syntax for type json。
+                const ors = [];
+                for (const v of val) {
+                  values.push(JSON.stringify([v]));
+                  ors.push(`"${toSnake(key)}" @> $${idx}::jsonb`);
+                  idx += 1;
+                }
+                parts.push(ors.length > 1 ? `(${ors.join(' OR ')})` : ors[0]);
+                break;
+              }
               values.push(val.map(String));
               parts.push(nested
                 ? `${column} = ANY($${idx}::text[])`
@@ -72,6 +88,16 @@ export function buildWhere(filter = {}, startIndex = 1) {
             case '$nin':
               // Mongo 语义：字段值不在列表内（含字段缺失也算“不在”）
               if (!Array.isArray(val) || !val.length) break;
+              if (topJsonb) {
+                const ands = [];
+                for (const v of val) {
+                  values.push(JSON.stringify([v]));
+                  ands.push(`NOT ("${toSnake(key)}" @> $${idx}::jsonb)`);
+                  idx += 1;
+                }
+                parts.push(ands.length > 1 ? `(${ands.join(' AND ')})` : ands[0]);
+                break;
+              }
               values.push(nested ? val.map(String) : val);
               parts.push(`(${column} IS NULL OR NOT (${column} = ANY($${idx}::text[])))`);
               idx += 1;
@@ -112,6 +138,10 @@ export function buildWhere(filter = {}, startIndex = 1) {
       if (Array.isArray(raw)) {
         values.push(raw); parts.push(`${column} = ANY($${idx}::text[])`); idx += 1; continue;
       }
+      if (topJsonb && typeof raw !== 'object') {
+        // JSONB 数组列按标量等值 → 数组包含该标量
+        values.push(JSON.stringify([raw])); parts.push(`"${toSnake(key)}" @> $${idx}::jsonb`); idx += 1; continue;
+      }
       values.push(raw); parts.push(`${column} = $${idx}`); idx += 1;
     }
     return parts.length ? parts.join(' AND ') : 'TRUE';
@@ -126,15 +156,18 @@ const SAFE_ORDER = /^-?[a-zA-Z_][a-zA-Z0-9_]*$/;
 export function buildOrderBy(orderBy) {
   if (!orderBy) return '';
   const parts = [];
+  // Mongo 语义：null/缺失视为“最小值”——升序排最前、降序排最后。
+  // PG 默认 ASC 为 NULLS LAST、DESC 为 NULLS FIRST，正好相反，需显式指定 NULLS 位置。
   if (typeof orderBy === 'string') {
     for (const raw of orderBy.split(/\s+/).filter(Boolean)) {
       const dir = raw.startsWith('-') ? 'DESC' : 'ASC';
       const f = raw.replace(/^-/, '');
-      if (SAFE_ORDER.test(f)) parts.push(`${col(f)} ${dir}`);
+      if (SAFE_ORDER.test(f)) parts.push(`${col(f)} ${dir} ${dir === 'DESC' ? 'NULLS LAST' : 'NULLS FIRST'}`);
     }
   } else if (typeof orderBy === 'object') {
     for (const [f, dir] of Object.entries(orderBy)) {
-      if (SAFE_ORDER.test(f)) parts.push(`${col(f)} ${Number(dir) < 0 ? 'DESC' : 'ASC'}`);
+      const d = Number(dir) < 0 ? 'DESC' : 'ASC';
+      if (SAFE_ORDER.test(f)) parts.push(`${col(f)} ${d} ${d === 'DESC' ? 'NULLS LAST' : 'NULLS FIRST'}`);
     }
   }
   return parts.length ? ` ORDER BY ${parts.join(', ')}` : '';

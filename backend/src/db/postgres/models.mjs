@@ -1,11 +1,23 @@
 // PostgreSQL 版模型集合（与 Mongo 模型 1:1 对应）
 // 每个模型通过通用工厂生成，行为与 Mongoose 常用 API 对齐
 import { createModel } from './modelFactory.mjs';
+import { deriveDefaultsFromMongoose } from './deriveDefaults.mjs';
+
+// 惰性默认值派生：不在此静态 import models/*（否则与“模型按 DB_DRIVER 反向 import postgres/models.mjs”
+// 形成 ESM 循环依赖，导致进程崩溃）。改为 createModel 首次 create 时动态 import 同名 Mongoose 模型并缓存。
+const withDefaults = (table, mongoModelName, opts = {}) =>
+  createModel(table, {
+    ...opts,
+    defaultsLoader: async () => {
+      const mod = await import(`../../models/${mongoModelName}.mjs`);
+      return deriveDefaultsFromMongoose(mod.default);
+    },
+  });
 
 // 注意：Mongo 的 User schema 未对 passwordHash 设 select:false，
 // 登录流程依赖直接读取该字段，因此这里不能默认剔除（必须与 Mongo 行为一致）。
 // 接口层不应把 user 文档整体回传，由各路由自行挑选字段。
-export const PgUser = createModel('users', {
+export const PgUser = withDefaults('users', 'User', {
   methods: {
     // 与 Mongo userSchema.methods.isPlanActive 完全一致
     isPlanActive() {
@@ -14,43 +26,43 @@ export const PgUser = createModel('users', {
     },
   },
 });
-export const PgUserGroup = createModel('user_groups');
-export const PgHotel = createModel('hotels');
-export const PgMonitorList = createModel('monitor_lists');
-export const PgScrapeRecord = createModel('scrape_records');
-export const PgScrapeJob = createModel('scrape_jobs');
-export const PgAlert = createModel('alerts');
-export const PgAlertRule = createModel('alert_rules');
-export const PgCreditAccount = createModel('credit_accounts');
-export const PgCreditLedger = createModel('credit_ledgers');
-export const PgCreditOrder = createModel('credit_orders');
-export const PgCreditRechargeRequest = createModel('credit_recharge_requests');
-export const PgOrder = createModel('orders');
-export const PgAibotBot = createModel('aibot_bots', {
+export const PgUserGroup = withDefaults('user_groups', 'UserGroup');
+export const PgHotel = withDefaults('hotels', 'Hotel');
+export const PgMonitorList = withDefaults('monitor_lists', 'MonitorList');
+export const PgScrapeRecord = withDefaults('scrape_records', 'ScrapeRecord');
+export const PgScrapeJob = withDefaults('scrape_jobs', 'ScrapeJob');
+export const PgAlert = withDefaults('alerts', 'Alert');
+export const PgAlertRule = withDefaults('alert_rules', 'AlertRule');
+export const PgCreditAccount = withDefaults('credit_accounts', 'CreditAccount');
+export const PgCreditLedger = withDefaults('credit_ledgers', 'CreditLedger');
+export const PgCreditOrder = withDefaults('credit_orders', 'CreditOrder');
+export const PgCreditRechargeRequest = withDefaults('credit_recharge_requests', 'CreditRechargeRequest');
+export const PgOrder = withDefaults('orders', 'Order');
+export const PgAibotBot = withDefaults('aibot_bots', 'AibotBot', {
   sensitive: ['bot_secret'],
   methods: { isUsable() { return this.status === 'active'; } },
 });
-export const PgAibotIdentity = createModel('aibot_identities', {
+export const PgAibotIdentity = withDefaults('aibot_identities', 'AibotIdentity', {
   sensitive: ['identity_code_hash'],
   methods: { isActive() { return this.status === 'active'; } },
 });
-export const PgAibotBinding = createModel('aibot_bindings', {
+export const PgAibotBinding = withDefaults('aibot_bindings', 'AibotBinding', {
   sensitive: ['webhook_key'],
   methods: { isPushable() { return this.status === 'active' && Boolean(this.chatid); } },
 });
-export const PgFeishuApp = createModel('feishu_apps', {
+export const PgFeishuApp = withDefaults('feishu_apps', 'FeishuApp', {
   sensitive: ['app_secret'],
   methods: { isUsable() { return this.status === 'active'; } },
 });
-export const PgCtripSession = createModel('ctrip_sessions');
-export const PgSystemConfig = createModel('system_configs');
-export const PgWechatConfig = createModel('wechat_configs');
-export const PgAiAdvicePageCache = createModel('ai_advice_page_caches');
-export const PgAiAdviceFeedback = createModel('ai_advice_feedbacks');
-export const PgRangeAdviceCache = createModel('range_advice_caches');
-export const PgRangeAdviceLog = createModel('range_advice_logs');
-export const PgGeoHotelCache = createModel('geo_hotel_caches');
-export const PgOperationLog = createModel('operation_logs');
+export const PgCtripSession = withDefaults('ctrip_sessions', 'CtripSession');
+export const PgSystemConfig = withDefaults('system_configs', 'SystemConfig');
+export const PgWechatConfig = withDefaults('wechat_configs', 'WechatConfig');
+export const PgAiAdvicePageCache = withDefaults('ai_advice_page_caches', 'AiAdvicePageCache');
+export const PgAiAdviceFeedback = withDefaults('ai_advice_feedbacks', 'AiAdviceFeedback');
+export const PgRangeAdviceCache = withDefaults('range_advice_caches', 'RangeAdviceCache');
+export const PgRangeAdviceLog = withDefaults('range_advice_logs', 'RangeAdviceLog');
+export const PgGeoHotelCache = withDefaults('geo_hotel_caches', 'GeoHotelCache');
+export const PgOperationLog = withDefaults('operation_logs', 'OperationLog');
 
 // 表名 → 模型，供驱动切换时按需取用
 export const pgModels = {

@@ -95,6 +95,9 @@ export function translatePipeline(table, pipeline) {
   let having = null;
   let select = null;
   let order = '';
+  // 纯排序（$sort 后没有 $group/$count）时，最终 ORDER BY 需延迟决定：
+  // 若后续出现了 $group/$count，则前面的 $sort 只是分组前排序（给 $first/$last 用），不能作最终排序。
+  let pendingOrder = '';
   let limit = '';
   // $first/$last 需要尊重 $group 之前的 $sort 顺序（Mongo 语义）
   let preSortExpr = null;
@@ -133,6 +136,8 @@ export function translatePipeline(table, pipeline) {
         __orderExpr: preSortExpr,
         __unwindPath: unwindJson ? unwindJson.raw : null,
       };
+      // 分组前的 $sort 只供 $first/$last 内部排序用，不能成为最终 ORDER BY
+      pendingOrder = '';
       for (const [k, v] of Object.entries(arg)) {
         if (k === '_id') {
           if (v === null) continue;
@@ -161,14 +166,23 @@ export function translatePipeline(table, pipeline) {
     }
 
     if (op === '$sort') {
-      const parts = Object.entries(arg).map(([k, dir]) => `"${snakePath(k)}" ${Number(dir) < 0 ? 'DESC' : 'ASC'}`);
-      // 在 $group 之前的 $sort 只影响 $first/$last 的取值顺序，
-      // 不能作为最终 ORDER BY（否则列不在 GROUP BY 中会报语法错误）。
-      if (!groupBy && !select) {
-        preSortExpr = parts.join(', ');
-        continue;
+      // 基础排序表达式（不含 NULLS）：供 $first/$last 的 array_agg 内部排序使用，
+      // 其 DESC 替换依赖 “<col> ASC” 的朴素形态。
+      const baseParts = Object.entries(arg).map(([k, dir]) => `"${snakePath(k)}" ${Number(dir) < 0 ? 'DESC' : 'ASC'}`);
+      // 最终结果排序表达式（含 NULLS 位置，对齐 Mongo null 视为最小值的语义）。
+      const finalParts = Object.entries(arg).map(([k, dir]) => {
+        const d = Number(dir) < 0 ? 'DESC' : 'ASC';
+        return `"${snakePath(k)}" ${d} ${d === 'DESC' ? 'NULLS LAST' : 'NULLS FIRST'}`;
+      });
+      preSortExpr = baseParts.join(', ');
+      if (groupBy || select) {
+        // $sort 在 $group 之后 → 最终排序
+        order = ` ORDER BY ${finalParts.join(', ')}`;
+      } else {
+        // $sort 在 $group 之前（或纯排序）：先暂存为最终排序候选；
+        // 若后续真的出现 $group/$count，会在那里清空 pendingOrder（只保留给 $first/$last）。
+        pendingOrder = ` ORDER BY ${finalParts.join(', ')}`;
       }
-      order = ` ORDER BY ${parts.join(', ')}`;
       continue;
     }
 
@@ -177,6 +191,7 @@ export function translatePipeline(table, pipeline) {
 
     if (op === '$count') {
       select = 'count(*)::int AS "' + snake(String(arg)) + '"';
+      pendingOrder = '';
       continue;
     }
 
@@ -198,7 +213,9 @@ export function translatePipeline(table, pipeline) {
   let sql = `SELECT ${cols} FROM ${from} WHERE ${where}`;
   if (groupBy) sql += ` GROUP BY ${groupBy}`;
   if (having) sql += ` HAVING ${having}`;
-  sql += order + limit;
+  // 纯排序（$sort 后无 group/count）时，pendingOrder 即为最终排序；否则用 group 后的 order。
+  const finalOrder = groupBy || select ? order : (order || pendingOrder);
+  sql += finalOrder + limit;
   return { sql, values };
 }
 
