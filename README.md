@@ -60,6 +60,7 @@ pm2 ls
 - API：`docs/API_GUIDE.md`
 - 对齐矩阵：`docs/admin-h5-alignment.md`
 - Smoke：`bash ops/scripts/smoke.sh`
+- 测试指南：`docs/TESTING.md`
 - 归档清单：`_archive/2026-08-03-workspace-cleanup/MANIFEST.md`
 
 ## 明确不在主目录的内容

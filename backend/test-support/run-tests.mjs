@@ -1,0 +1,128 @@
+// backend/test-support/run-tests.mjs
+//
+// 自包含的测试入口：一条命令即可跑 backend 全部用例，无需手工准备 MongoDB。
+//
+// 行为：
+//   1) 若未提供外部 MONGO_TEST_URI，则用 mongodb-memory-server 启动一个内存 MongoDB，
+//      默认监听 27018（与历史测试约定一致）。
+//   2) 设置 MONGODB_URI / MONGO_TEST_URI 指向该实例，确保用例绝不连到生产库。
+//   3) 通过 NODE_OPTIONS=--import ./test-support/isolate-db.mjs 让每个测试文件
+//      使用独立数据库名（并行安全）。
+//   4) 以 child_process 方式运行 `node --test`（隔离 preload 经 NODE_OPTIONS 注入），
+//      把退出码透传出去。
+//
+// 用法：
+//   npm test                       # 自包含（推荐）
+//   MONGO_TEST_URI=mongodb://... npm test   # 复用已有 Mongo（CI service 容器）
+//   TEST_CLI_ARGS="test/foo.test.mjs" npm test   # 仅跑指定文件
+import { spawn } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import path from 'node:path';
+
+const supportDir = path.dirname(fileURLToPath(import.meta.url));
+const backendRoot = path.resolve(supportDir, '..');
+const isolateEntry = pathToFileURL(path.join(supportDir, 'isolate-db.mjs')).href;
+
+const MONGO_PORT = Number(process.env.MONGO_TEST_PORT || 27018);
+
+function log(msg) {
+  process.stdout.write(`[test-runner] ${msg}\n`);
+}
+
+let memoryServer = null;
+
+async function loadEnvFile() {
+  // 可选：backend/.env.test（如复制 .env.test.example 而来），用于复用外部 Mongo/CI
+  try {
+    const dotenv = await import('dotenv');
+    dotenv.default.config({ path: path.join(backendRoot, '.env.test') });
+  } catch {
+    // dotenv 缺失时忽略
+  }
+}
+
+async function ensureMongo() {
+  if (process.env.MONGO_TEST_URI) {
+    log(`复用外部 MONGO_TEST_URI=${process.env.MONGO_TEST_URI}`);
+    process.env.MONGODB_URI = process.env.MONGODB_URI || process.env.MONGO_TEST_URI;
+    return;
+  }
+
+  let MongoMemoryServer;
+  try {
+    ({ MongoMemoryServer } = await import('mongodb-memory-server'));
+  } catch {
+    log('未安装 mongodb-memory-server，且未提供 MONGO_TEST_URI。');
+    log('请执行：npm i -D mongodb-memory-server，或设置 MONGO_TEST_URI 指向已有 Mongo。');
+    process.exit(2);
+  }
+
+  log(`启动内存 MongoDB（127.0.0.1:${MONGO_PORT}）…`);
+  memoryServer = await MongoMemoryServer.create({
+    instance: { port: MONGO_PORT, dbName: 'hotelradar_test' },
+  });
+  const uri = `mongodb://127.0.0.1:${MONGO_PORT}/hotelradar_test`;
+  process.env.MONGO_TEST_URI = uri;
+  process.env.MONGODB_URI = uri;
+  log(`内存 MongoDB 就绪：${uri}`);
+}
+
+function buildArgs() {
+  const extra = (process.env.TEST_CLI_ARGS || '').trim();
+  const passthrough = extra ? extra.split(/\s+/).filter(Boolean) : [];
+  // 默认让 node 自动发现 test/ 下的用例；也支持透传指定文件/模式
+  return ['--test', ...passthrough];
+}
+
+async function run() {
+  await loadEnvFile();
+  await ensureMongo();
+
+  const args = buildArgs();
+  log(`node ${args.join(' ')}`);
+  const child = spawn(process.execPath, args, {
+    cwd: backendRoot,
+    stdio: 'inherit',
+    env: {
+      ...process.env,
+      // 让子测试进程继承隔离 preload（双保险：命令行已带 --import）
+      NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import ${isolateEntry}`]
+        .filter(Boolean)
+        .join(' '),
+    },
+  });
+
+  const code = await new Promise((resolve) => {
+    child.on('exit', (c) => resolve(c ?? 1));
+    child.on('error', (err) => {
+      console.error('[test-runner] 启动测试进程失败：', err);
+      resolve(1);
+    });
+  });
+
+  await cleanup();
+  process.exit(code);
+}
+
+async function cleanup() {
+  if (memoryServer) {
+    try {
+      await memoryServer.stop();
+    } catch {}
+  }
+}
+
+process.on('SIGINT', async () => {
+  await cleanup();
+  process.exit(130);
+});
+process.on('SIGTERM', async () => {
+  await cleanup();
+  process.exit(143);
+});
+
+run().catch(async (err) => {
+  console.error('[test-runner] 未捕获错误：', err);
+  await cleanup();
+  process.exit(1);
+});

@@ -1,0 +1,143 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: backend (test)
+    runs-on: ubuntu-latest
+    services:
+      mongo:
+        image: mongo:7
+        ports:
+          - 27018:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.runCommand({ ping: 1 }).ok'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      MONGO_TEST_URI: mongodb://127.0.0.1:27018/hotelradar_test
+      MONGODB_URI: mongodb://127.0.0.1:27018/hotelradar_test
+      JWT_SECRET: dev_secret
+      REDIS_DISABLED: "true"
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - name: Install dependencies
+        env:
+          MONGOMS_DISABLE_POSTINSTALL: "1"
+        run: npm ci
+      - name: Run tests (reuse service MongoDB)
+        run: npm test
+
+  backend-pg:
+    name: backend (postgres)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: hotelradar
+          POSTGRES_PASSWORD: ci_pass
+          POSTGRES_DB: hotelradar_test
+        ports:
+          - 54329:5432
+        options: >-
+          --health-cmd "pg_isready -U hotelradar -d hotelradar_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PG_URL: postgres://hotelradar:ci_pass@127.0.0.1:54329/hotelradar_test
+      DB_DRIVER: postgres
+      JWT_SECRET: dev_secret
+      REDIS_DISABLED: "true"
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - name: Install dependencies
+        env:
+          MONGOMS_DISABLE_POSTINSTALL: "1"
+        run: npm ci
+      - name: Load PostgreSQL schema
+        run: |
+          PGPASSWORD=ci_pass psql -h 127.0.0.1 -p 54329 -U hotelradar -d hotelradar_test -f src/db/postgres/schema.sql
+        env:
+          PGPASSWORD: ci_pass
+      - name: PG adapter defaults guard (offline)
+        run: node --test test/pgAdapterDefaults.test.mjs
+      - name: PG adapter integration (real PG)
+        run: node --test test/postgresAdapter.test.mjs
+
+  frontend-h5:
+    name: frontend-h5 (test + build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend-h5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend-h5/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  admin:
+    name: admin (test + build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: admin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: admin/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  desktop:
+    name: desktop (test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - run: npm ci
+      - run: npm test

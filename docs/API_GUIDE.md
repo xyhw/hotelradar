@@ -109,6 +109,10 @@ Body 可选字段：
 
 `providerId` 为必填，可选值为 `jinjiang`、`huazhu`。
 
+返回体：`{ results: [...], meta: {...}|null, errors: string[] }`。
+
+> `errors` 为各 provider 的失败原因数组，元素形如 `"[<providerId>] <原因>"`（例如 `"[ctrip] 云端携程采集已停用，请在桌面版「本地携程采集」中直接搜索酒店"`）。当 `results` 为空且 `errors` 非空时，前端会以 toast 提示首条错误（去掉前缀）。注意：云端携程采集默认停用（`CLOUD_CTRIP_ENABLED` 非 `true` 时短路返回该提示），携程搜索请在桌面版「本地携程采集」中进行。
+
 ### 2.2 附近酒店
 `GET /api/hotels/nearby?lat=31.2&lng=121.4&radius=3`（需登录）
 
