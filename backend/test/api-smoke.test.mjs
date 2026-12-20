@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import mongoose from 'mongoose';
 
 // v2 修复：默认连独立测试库 hotelradar_test（沿用 syncIndexes.test.mjs 范式），绝不连生产库。
 // 背景：曾默认连生产库泄漏 test-openid/TEST-HOTEL/HZTEST 数据，残留监控被调度采集
 // empty_room_list 三连触发华住通道冷却，误伤真实酒店采集。
-const MONGODB_TEST_URI = process.env.MONGO_TEST_URI || 'mongodb://127.0.0.1:27018/hotelradar_test';
+const MONGODB_TEST_URI =
+  process.env.MONGO_TEST_URI || process.env.MONGODB_URI || 'mongodb://127.0.0.1:27018/hotelradar_test';
 const BASE_URL = process.env.TEST_BASE_URL || 'http://127.0.0.1:3015';
 const PORT = String(new URL(BASE_URL).port || 3015);
 const OPENID = `test-openid-${Date.now()}`;
@@ -42,8 +44,8 @@ await mongoose.connection.dropDatabase();
 await mongoose.disconnect();
 
 test('boot test server', async () => {
-  serverProc = spawn('node', ['src/app.mjs'], {
-    cwd: new URL('..', import.meta.url).pathname,
+  serverProc = spawn(process.execPath, ['src/app.mjs'], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
     env: {
       ...process.env,
       NODE_ENV: 'development',
@@ -52,6 +54,8 @@ test('boot test server', async () => {
       SCRAPE_QUEUE_DISABLED: 'true',
       MONGODB_URI: MONGODB_TEST_URI,
       REDIS_URL: process.env.REDIS_URL || 'redis://127.0.0.1:6379',
+      // 自包含测试不依赖 Redis：显式禁用，服务以降级模式启动即可
+      REDIS_DISABLED: process.env.REDIS_DISABLED || 'true',
       JWT_SECRET: process.env.JWT_SECRET || 'dev_secret'
     },
     stdio: 'pipe'

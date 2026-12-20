@@ -7,7 +7,8 @@ import { describe, it, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-const alertSrc = readFileSync(new URL('../src/services/alertService.mjs', import.meta.url), 'utf8');
+// 归一化换行：源码在 Windows 检出为 CRLF，正则里的 \n 需在 LF 文本上匹配，跨平台一致。
+const alertSrc = readFileSync(new URL('../src/services/alertService.mjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 
 describe('A1 告警文案去互动（纯通知语义）', () => {
   it('buildSingleAlertContent 默认引导不再含「回复指令」文案，改为 H5 引导', () => {

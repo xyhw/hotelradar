@@ -23,7 +23,9 @@ import mongoose from 'mongoose';
 dotenv.config();
 before(async () => {
   if (mongoose.connection.readyState === 0) {
-    await mongoose.connect(process.env.MONGODB_URI);
+    await mongoose.connect(
+      process.env.MONGODB_URI || process.env.MONGO_TEST_URI || 'mongodb://127.0.0.1:27018/hotelradar_test'
+    );
   }
 });
 after(async () => {

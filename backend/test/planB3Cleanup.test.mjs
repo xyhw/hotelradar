@@ -5,8 +5,9 @@
 // 4) 'api' 档死分支与 planMap 直读（无过期结算）模式全库清零
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { execSync } from 'node:child_process';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import http from 'node:http';
 import mongoose from 'mongoose';
@@ -33,7 +34,32 @@ const ENTITLEMENT_KEYS = [
 ];
 
 const MONGO_URI = 'mongodb://127.0.0.1:27018/hotelradar_test_b3cleanup';
-const ROOT = '/home/bttme/hotelradar-v1.01';
+// 跨平台根目录：本文件位于 <repo>/backend/test，故 backend 根 = ..，仓库根 = backend/..
+const BACKEND_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const ROOT = path.resolve(BACKEND_ROOT, '..');
+
+// 跨平台源码检索：替代 grep，避免依赖 shell / 平台。
+function walkFiles(dir, ext, acc = []) {
+  for (const name of readdirSync(dir)) {
+    if (name === 'node_modules' || name === '.git') continue;
+    const full = path.join(dir, name);
+    const st = statSync(full);
+    if (st.isDirectory()) walkFiles(full, ext, acc);
+    else if (!ext || full.endsWith(ext)) acc.push(full);
+  }
+  return acc;
+}
+
+function grepLines(needle, dir, ext = '.mjs') {
+  const out = [];
+  for (const file of walkFiles(dir, ext)) {
+    const text = readFileSync(file, 'utf8');
+    text.split(/\r?\n/).forEach((line, i) => {
+      if (line.includes(needle)) out.push(`${path.relative(dir, file)}:${i + 1}:${line.trim()}`);
+    });
+  }
+  return out;
+}
 
 let server, baseUrl;
 
@@ -158,26 +184,20 @@ describe('B3 判定统一与过渡字段清理', () => {
 
   // ---- 4) 源码断言：死代码/孤儿模式清零 ----
   test('源码：后端全库无 competitorManageEnabled 引用', async () => {
-    const out = execSync(
-      "grep -rn competitorManageEnabled src/ --include='*.mjs' || true",
-      { cwd: `${ROOT}/backend`, encoding: 'utf8' },
-    );
+    const out = grepLines('competitorManageEnabled', path.join(BACKEND_ROOT, 'src'), '.mjs').join('\n');
     assert.equal(out.trim(), '');
   });
 
   test('源码：requirePlan 实现已删除、src 无调用', async () => {
-    const mw = readFileSync(`${ROOT}/backend/src/middleware/auth.mjs`, 'utf8');
+    const mw = readFileSync(path.join(BACKEND_ROOT, 'src/middleware/auth.mjs'), 'utf8');
     assert.ok(!mw.includes('requirePlan'), 'middleware/auth.mjs 应无 requirePlan 残留');
-    const out = execSync(
-      "grep -rn 'requirePlan(' src/ --include='*.mjs' || true",
-      { cwd: `${ROOT}/backend`, encoding: 'utf8' },
-    );
+    const out = grepLines('requirePlan(', path.join(BACKEND_ROOT, 'src'), '.mjs').join('\n');
     assert.equal(out.trim(), '', 'src 不应有 requirePlan 调用/定义');
   });
 
   test('源码：aiAdvice/monitor 无 planMap 直读模式（过期结算统一走 getUserEntitlements）', async () => {
     for (const f of ['src/routes/aiAdvice.mjs', 'src/routes/monitor.mjs']) {
-      const src = readFileSync(`${ROOT}/backend/${f}`, 'utf8');
+      const src = readFileSync(path.join(BACKEND_ROOT, f), 'utf8');
       assert.ok(!src.includes('planMap.get('), `${f} 不应再有 planMap.get 直读（无过期结算的权益泄漏模式）`);
       assert.ok(!src.includes('PLAN_DEFAULTS'), `${f} 不应再有 PLAN_DEFAULTS 兜底`);
       assert.ok(src.includes('getUserEntitlements'), `${f} 应经 getUserEntitlements 取 planDef`);
@@ -185,16 +205,13 @@ describe('B3 判定统一与过渡字段清理', () => {
   });
 
   test("源码：aiAdvice 无 'api' 档死分支（planRank/label）", async () => {
-    const src = readFileSync(`${ROOT}/backend/src/routes/aiAdvice.mjs`, 'utf8');
+    const src = readFileSync(path.join(BACKEND_ROOT, 'src/routes/aiAdvice.mjs'), 'utf8');
     assert.ok(!src.includes("=== 'api'"), "aiAdvice.mjs 不应再有 'api' 档字面量比较");
     assert.ok(!src.includes('API版'));
   });
 
   test('源码：前端 Competitors.vue/hotels.ts/profile.ts 无 competitorManageEnabled', async () => {
-    const out = execSync(
-      'grep -rn competitorManageEnabled src/ || true',
-      { cwd: `${ROOT}/frontend-h5`, encoding: 'utf8' },
-    );
+    const out = grepLines('competitorManageEnabled', path.join(ROOT, 'frontend-h5', 'src'), null).join('\n');
     assert.equal(out.trim(), '');
   });
 

@@ -3,6 +3,7 @@
 //      零 mongo、零浏览器进程，纯行为验证；纯函数直接断言。
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
 
 import {
   resolveCtripProfileDirForUser,
@@ -74,8 +75,8 @@ const noopDeps = {
 
 describe('ctripProfileDirForUser 目录派生（lib 层）', () => {
   it('合法 userId → per-user 目录拼接', () => {
-    assert.equal(ctripProfileDirForUser('u123'), `${CTRIP_PROFILES_BASE_DIR}/u123`);
-    assert.equal(ctripProfileDirForUser('66f0aabbccdd112233'), `${CTRIP_PROFILES_BASE_DIR}/66f0aabbccdd112233`);
+    assert.equal(ctripProfileDirForUser('u123'), path.join(CTRIP_PROFILES_BASE_DIR, 'u123'));
+    assert.equal(ctripProfileDirForUser('66f0aabbccdd112233'), path.join(CTRIP_PROFILES_BASE_DIR, '66f0aabbccdd112233'));
   });
 
   it('非法/空 userId → 空串（调用方必须兜底）', () => {
@@ -130,7 +131,7 @@ describe('resolveCtripProfileDirForUser 解析规则', () => {
       sessionModel: makeFakeSessionModel([{ userId: 'u2', profileDir: '', status: 'active' }]),
     };
     const r = await resolveCtripProfileDirForUser('u2', deps);
-    assert.equal(r.profileDir, `${CTRIP_PROFILES_BASE_DIR}/u2`);
+    assert.equal(r.profileDir, path.join(CTRIP_PROFILES_BASE_DIR, 'u2'));
   });
 
   it('③ status=expired / rebinding → fail-fast CTRIP_LOGIN_WALL（不起浏览器）', async () => {
