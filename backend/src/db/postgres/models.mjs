@@ -2,15 +2,21 @@
 // 每个模型通过通用工厂生成，行为与 Mongoose 常用 API 对齐
 import { createModel } from './modelFactory.mjs';
 import { deriveDefaultsFromMongoose } from './deriveDefaults.mjs';
+import mongoose from 'mongoose';
 
 // 惰性默认值派生：不在此静态 import models/*（否则与“模型按 DB_DRIVER 反向 import postgres/models.mjs”
 // 形成 ESM 循环依赖，导致进程崩溃）。改为 createModel 首次 create 时动态 import 同名 Mongoose 模型并缓存。
+// 关键：DB_DRIVER=postgres 且设置 PG_URL 时，models/*.mjs 的默认导出会被切换成 PG 模型（无 .schema），
+// 若仍取 mod.default 会派生出空 defaults，导致 queuedAt 等字段落 NULL。因此始终优先取 mongoose.models 里的
+// 原始 Mongoose 模型（models/*.mjs 在导出切换前已用 mongoose.model(...) 注册），仅在缺失时才回退到动态 import。
 const withDefaults = (table, mongoModelName, opts = {}) =>
   createModel(table, {
     ...opts,
     defaultsLoader: async () => {
+      const registered = mongoose.models[mongoModelName];
+      if (registered) return deriveDefaultsFromMongoose(registered);
       const mod = await import(`../../models/${mongoModelName}.mjs`);
-      return deriveDefaultsFromMongoose(mod.default);
+      return deriveDefaultsFromMongoose(mongoose.models[mongoModelName] || mod.default);
     },
   });
 

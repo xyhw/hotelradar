@@ -9,7 +9,8 @@
     "dev:local-test": "cross-env LOCAL_TEST_SERVER=true node src/dev/localTestServer.mjs",
     "start": "node src/app.mjs",
     "test": "node test-support/run-tests.mjs",
-    "test:direct": "node --test"
+    "test:direct": "node --test",
+    "check:syntax": "node scripts/check-syntax.mjs"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.75.0",

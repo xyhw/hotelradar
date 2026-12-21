@@ -5,12 +5,26 @@
 // 本测试离线运行（不连数据库），只校验 defaults 派生逻辑与关键字段取值。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import mongoose from 'mongoose';
 
 import { deriveDefaultsFromMongoose } from '../src/db/postgres/deriveDefaults.mjs';
 import { pgModels } from '../src/db/postgres/models.mjs';
-import MMonitorList from '../src/models/MonitorList.mjs';
-import MScrapeJob from '../src/models/ScrapeJob.mjs';
-import MAlert from '../src/models/Alert.mjs';
+// 注意：DB_DRIVER=postgres 且设置 PG_URL 时，这些模块的默认导出会被切换为 PG 模型（无 .schema）。
+// 派生默认值的单一事实源始终是原始 Mongoose 模型，故这里从 mongoose.models 取，与生产 defaultsLoader 一致。
+import '../src/models/MonitorList.mjs';
+import '../src/models/ScrapeJob.mjs';
+import '../src/models/Alert.mjs';
+
+const MMonitorList = mongoose.models.MonitorList;
+const MScrapeJob = mongoose.models.ScrapeJob;
+const MAlert = mongoose.models.Alert;
+
+test('默认值派生源必须是原始 Mongoose 模型（防 PG 模式下取到 PG 模型致 defaults 为空）', () => {
+  for (const [name, model] of [['MonitorList', MMonitorList], ['ScrapeJob', MScrapeJob], ['Alert', MAlert]]) {
+    assert.ok(model, `${name} 应已注册到 mongoose.models`);
+    assert.ok(model.schema && model.schema.paths, `${name} 必须带 Mongoose schema（非 PG 模型）`);
+  }
+});
 
 const resolve = (defaults, key) => {
   const dv = defaults[key];
