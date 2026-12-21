@@ -55,10 +55,22 @@
           <button class="records-refresh" type="button" @click="clearSynced">清理已同步</button>
         </div>
       </div>
-      <p class="records-tip">记录每次采集都存在本地 SQLite，云端同步状态见上。</p>
+      <p class="records-tip">记录每次采集都存在本地 SQLite，云端同步状态见上；默认显示最近 7 天，可按日期切换。</p>
+      <div v-if="visibleDateGroups.length > 1" class="records-days">
+        <button
+          v-for="g in visibleDateGroups"
+          :key="g.key"
+          type="button"
+          class="records-day"
+          :class="{ active: g.key === activeDate }"
+          @click="activeDate = g.key"
+        >{{ g.label }} <span>{{ g.items.length }}</span></button>
+      </div>
+      <button v-if="hasOlderDays" type="button" class="records-more" @click="showAllDays = true">查看更早记录（{{ olderCount }} 天）</button>
+      <button v-else-if="showAllDays" type="button" class="records-more" @click="showAllDays = false">收起较早记录</button>
       <div v-if="!records.length" class="records-empty">暂无本地采集记录，去携程浏览器采集一次吧。</div>
       <ul v-else class="records-list">
-        <li v-for="item in records" :key="item.id" @click="showDetail(item.id)">
+        <li v-for="item in pagedRecords" :key="item.id" @click="showDetail(item.id)">
           <div class="rec-main">
             <span class="rec-name">{{ item.hotelName || ('酒店 ' + item.hotelId) }}</span>
             <span class="rec-meta">{{ item.checkIn }} → {{ item.checkOut }} · {{ item.roomCount }} 房型</span>
@@ -98,7 +110,7 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, ref, onMounted, onUnmounted } from 'vue'
+import { reactive, ref, computed, onMounted, onUnmounted } from 'vue'
 import { isDesktopApp, cloudApiBase, openCtripBrowser, openCtripDetail, saveUploadSettings, outboxStats, syncOutbox, localCollections, localCollectionDetail, clearSyncedCollections, retryFailedCollections, type LocalCollection, type LocalCollectionDetail } from '../services/desktop'
 import { addMonitor } from '../services/hotels'
 import { getStoredAuthToken, getStoredUserId, saveUserId } from '../../../shared/authToken.mjs'
@@ -113,6 +125,39 @@ const syncMsg = ref('')
 const apiBase = cloudApiBase()
 const stats = reactive({ pending: 0, failed: 0, synced: 0, lastSyncText: '尚未同步' })
 const records = ref<LocalCollection[]>([])
+// 按日分页：把记录按采集日期（本地时区）分组，默认展示最新一天
+const dateKeyFor = (ms: number) => {
+  try { const d = new Date(ms); const p = (n: number) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}` } catch { return 'unknown' }
+}
+const dateLabelFor = (key: string) => {
+  if (key === 'unknown') return '未知日期'
+  try {
+    const [y, m, d] = key.split('-').map(Number)
+    const wd = ['日', '一', '二', '三', '四', '五', '六'][new Date(y, m - 1, d).getDay()]
+    return `${m}月${d}日 周${wd}`
+  } catch { return key }
+}
+const activeDate = ref<string>('')
+// 默认只看最近 7 天；更早的需要点“查看更早记录”展开
+const showAllDays = ref(false)
+const dateGroups = computed(() => {
+  const map = new Map<string, LocalCollection[]>()
+  for (const item of records.value) {
+    const k = dateKeyFor(item.createdAt)
+    if (!map.has(k)) map.set(k, [])
+    map.get(k)!.push(item)
+  }
+  return Array.from(map.entries())
+    .sort((a, b) => (a[0] < b[0] ? 1 : -1))
+    .map(([key, items]) => ({ key, label: dateLabelFor(key), items }))
+})
+const visibleDateGroups = computed(() => (showAllDays.value ? dateGroups.value : dateGroups.value.slice(0, 7)))
+const hasOlderDays = computed(() => !showAllDays.value && dateGroups.value.length > 7)
+const olderCount = computed(() => Math.max(0, dateGroups.value.length - 7))
+const pagedRecords = computed(() => {
+  const g = dateGroups.value.find((x) => x.key === activeDate.value)
+  return g ? g.items : records.value
+})
 const detailVisible = ref(false)
 const detail = ref<any>(null)
 const detailRooms = ref<any[]>([])
@@ -156,7 +201,13 @@ function formatTime(ms: number) {
 
 async function loadCollections() {
   if (!desktop) return
-  try { records.value = await localCollections() } catch {}
+  try {
+    records.value = await localCollections()
+    // 默认选中最新一天；若当前选中的日期已不存在，也回落到最新一天
+    if (!dateGroups.value.some((g) => g.key === activeDate.value)) {
+      activeDate.value = dateGroups.value[0]?.key || ''
+    }
+  } catch {}
 }
 
 async function refreshStats() {
@@ -297,6 +348,12 @@ p { color: #64748b; line-height: 1.7; }
 .records-actions { display: flex; gap: 8px; }
 .records-refresh { padding: 7px 14px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; color: #334155; cursor: pointer; }
 .records-tip { margin-top: 8px; font-size: 13px; color: #94a3b8; }
+.records-days { display: flex; gap: 8px; margin-top: 12px; overflow-x: auto; padding-bottom: 2px; }
+.records-day { flex: 0 0 auto; padding: 6px 12px; border: 1px solid #cbd5e1; border-radius: 999px; background: #fff; color: #334155; font-size: 13px; cursor: pointer; white-space: nowrap; }
+.records-day span { color: #94a3b8; margin-left: 2px; }
+.records-day.active { background: #0f5ead; border-color: #0f5ead; color: #fff; }
+.records-day.active span { color: #dbeafe; }
+.records-more { margin-top: 10px; padding: 7px 14px; border: 1px dashed #cbd5e1; border-radius: 8px; background: #fff; color: #0f5ead; font-size: 13px; cursor: pointer; }
 .records-empty { margin-top: 14px; padding: 16px; border-radius: 10px; background: #f8fafc; color: #94a3b8; font-size: 14px; text-align: center; }
 .records-list { margin-top: 12px; list-style: none; padding: 0; display: grid; gap: 8px; }
 .records-list li { display: flex; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 1px solid #eef2f7; border-radius: 10px; cursor: pointer; }

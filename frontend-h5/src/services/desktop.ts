@@ -70,7 +70,7 @@ export type LocalCollectionDetail = {
 export async function localCollections(): Promise<LocalCollection[]> {
   if (!isDesktopApp()) return []
   const { invoke } = await import('@tauri-apps/api/core')
-  return invoke<LocalCollection[]>('local_collections_list', { limit: 100 })
+  return invoke<LocalCollection[]>('local_collections_list', { limit: 500 })
 }
 
 export async function localCollectionDetail(id: string): Promise<LocalCollectionDetail> {

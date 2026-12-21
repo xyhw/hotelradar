@@ -1,0 +1,11 @@
+fix(desktop): stop background scheduler from hijacking user's visible ctrip window
+
+根因：调度器认领任务后强制导航同一个可见携程窗口到详情页，打断用户登录/浏览，
+携程判定会话异常（IsNonUser 置位）导致登录态反复丢失。
+
+- 新增 ctrip_window_in_use：用户可见携程窗口时，调度器整轮跳过，绝不认领/导航抢占
+- 自动采集改用隐藏窗口（open_ctrip_window_impl(visible=false)），绝不弹窗打扰
+- CollectorState 增 auto_collect 标记：自动采集完成后静默收尾（不弹主窗口、不聚焦）；
+  采集脚本在 __hrAutoCollect 时跳过 3 秒倒计时直接收尾；失败/异常路径复位标记
+- 顺带：登录后不再自动弹出携程浏览器（auth.ts）；本地采集记录按日分页、默认近 7 天可展开更早；
+  采集上报 lat/lng 由上一提交已含

@@ -373,10 +373,17 @@
           const roomCount = (normalizedRooms && normalizedRooms.length) || 0;
           const okMsg = `采集成功，已同步至 HotelRadar（${roomCount} 个房型）`;
           setProgress(100, okMsg);
-          // 醒目展示成功结果并倒计时，倒计时结束再返回主界面并关闭本窗口
-          beginFinish(okMsg, roomCount);
+          if (window.__hrAutoCollect) {
+            // 后台自动采集（隐藏窗口）：不做可见倒计时，直接静默收尾
+            window.__hrAutoCollect = 0;
+            doFinish(okMsg);
+          } else {
+            // 用户手动采集：醒目展示成功结果并倒计时，倒计时结束再返回主界面并关闭本窗口
+            beginFinish(okMsg, roomCount);
+          }
         } else if (syncStatus === 'failed') {
           track.style.display = 'none';
+          window.__hrAutoCollect = 0;
           const msg = String(result?.message || '请检查');
           // 方案 B：登录墙时留在详情页，明确提示“价格需登录，请登录后点采集”
           if (/需要登录|登录/.test(msg)) {
@@ -426,6 +433,7 @@
       } catch (error) {
         const message = error && error.message ? error.message : String(error);
         track.style.display = 'none';
+        window.__hrAutoCollect = 0;
         status.textContent = `采集失败：${message}`;
         setResult(false, '采集失败 · 点击重试');
         try { window.__hrCollectStatus = 'failed'; } catch {}
@@ -510,6 +518,30 @@
   try { patchXhr(); } catch {}
   try { ensureNavProgress(); } catch {}
   try { ensurePanel(); } catch {}
+  // 空白详情页兜底：WebView2 首次打开详情页偶发“只下了 HTML、React 没渲染”（正文近空、整页发灰）。
+  // 检测到详情页主体为空时自动重载一次（每个 URL 仅兜底一次，避免死循环）；渲染成功后清除标记。
+  (function () {
+    try {
+      if (!/\/hotels?\/\d+/.test(location.pathname)) return;
+      const key = 'hr-blank-reload:' + location.pathname;
+      const bodyTextWithoutPanel = () => {
+        const t = (document.body && document.body.innerText) || '';
+        // 去掉我们注入的采集面板文案，只衡量携程真实主体内容
+        return t.replace(/HotelRadar 本地采集[\s\S]*?采集当前酒店/m, '').trim();
+      };
+      setTimeout(() => {
+        try {
+          const real = bodyTextWithoutPanel();
+          if (real.length < 30 && sessionStorage.getItem(key) !== '1') {
+            sessionStorage.setItem(key, '1');
+            location.reload();
+          } else if (real.length >= 30) {
+            sessionStorage.removeItem(key);
+          }
+        } catch {}
+      }, 7000);
+    } catch {}
+  })();
   // 每次页面加载都把采集面板恢复到初始状态（隐藏的窗口重开时残留旧的“成功/倒计时”）；
   // 同时把“关闭”行为改成隐藏窗口，避免销毁 WebView2 导致重开卡死。
   (function () {

@@ -33,6 +33,9 @@ struct CollectorState {
     pending_job: Mutex<Option<(String, String)>>,
     // 携程页面最近上报的状态（登录态/是否详情页/是否有采集按钮），供调度器决策。
     ctrip_state: Mutex<Option<serde_json::Value>>,
+    // 当前这一轮采集是否为“后台自动采集”（调度器驱动）：自动采集完成后静默收尾，
+    // 不弹主窗口、不打扰用户可见的携程窗口。
+    auto_collect: Mutex<bool>,
 }
 
 // 本地轻量数据库（SQLite）路径
@@ -839,6 +842,28 @@ fn finish_ctrip_collection(
     } else {
         message
     };
+    // 是否是后台自动采集（调度器驱动）：是则静默收尾——只通知数据已到、关闭隐藏窗口，
+    // 绝不弹出/聚焦主窗口去打扰用户。
+    let is_auto = app
+        .try_state::<CollectorState>()
+        .and_then(|s| s.auto_collect.lock().ok().map(|v| *v))
+        .unwrap_or(false);
+    if is_auto {
+        let _ = app.emit_to(
+            "main",
+            "hotelradar-collected",
+            serde_json::json!({ "status": "synced", "message": msg, "auto": true }),
+        );
+        if let Some(state) = app.try_state::<CollectorState>() {
+            if let Ok(mut a) = state.auto_collect.lock() {
+                *a = false;
+            }
+        }
+        if let Some(win) = app.get_webview_window("ctrip-browser") {
+            let _ = win.close();
+        }
+        return Ok(());
+    }
     let _ = app.emit_to(
         "main",
         "hotelradar-collected",
@@ -1315,11 +1340,27 @@ fn ensure_ctrip_window_on(
 // 不再强依赖 ready()：只要按钮存在且空闲就点（页面懒加载时 ready 可能长期为 false）。
 fn trigger_ctrip_collect(win: &tauri::WebviewWindow) {
     let _ = win.eval(
-        "(function(){try{var a=window.__hrCtripAuto;if(a&&a.collectNow){a.collectNow();return;}if(a&&a.run){a.run();return;}var b=document.getElementById('hr-collector-button');if(b&&b.dataset.busy!=='1'&&!b.disabled){b.click();}}catch(e){}})()",
+        "(function(){try{window.__hrAutoCollect=1;var a=window.__hrCtripAuto;if(a&&a.collectNow){a.collectNow();return;}if(a&&a.run){a.run();return;}var b=document.getElementById('hr-collector-button');if(b&&b.dataset.busy!=='1'&&!b.disabled){b.click();}}catch(e){}})()",
     );
 }
 
+// 判断携程窗口是否正被用户使用：窗口存在且可见（用户打开在浏览/登录）。
+// 可见 = 正在被用户交互，自动采集必须让路，绝不导航/抢占。
+fn ctrip_window_in_use(app: &tauri::AppHandle) -> bool {
+    match app.get_webview_window("ctrip-browser") {
+        Some(win) => win.is_visible().unwrap_or(false),
+        None => false,
+    }
+}
+
 fn ctrip_schedule_tick(app: &tauri::AppHandle) {
+    // 核心防抢占：用户打开的携程窗口是“可见”的（在浏览/登录）。此时后台自动采集
+    // 绝不去认领/导航该窗口，避免把用户踢到登录墙或打断操作。直接跳过本轮，
+    // 等用户关闭携程窗口（变为非可见/销毁）后，下一轮再用隐藏窗口后台采集。
+    if ctrip_window_in_use(app) {
+        logging::info("[sched] 用户正在使用携程窗口（可见），跳过本轮自动采集，避免抢占");
+        return;
+    }
     let Some(settings) = read_upload_settings(app) else {
         return;
     };
@@ -1366,9 +1407,10 @@ fn ctrip_schedule_tick(app: &tauri::AppHandle) {
         "[sched] 认领 ctrip 任务 job={job_id} hotelId={hotel_id}"
     ));
 
-    // 2) 先确保携程窗口存在（新用户/未登录时停在首页，便于登录；不直接冲详情页）
+    // 2) 自动采集始终使用“隐藏”携程窗口：绝不弹给用户、绝不抢占用户可见窗口。
+    //（走到这里说明用户当前没有可见携程窗口在用）
     if app.get_webview_window("ctrip-browser").is_none() {
-        if let Err(e) = open_ctrip_window(app) {
+        if let Err(e) = open_ctrip_window_impl(app, false) {
             logging::warn(&format!("[sched] 打开携程窗口失败 job={job_id}: {e}"));
             let _ = sched_http(
                 "POST",
@@ -1390,6 +1432,10 @@ fn ctrip_schedule_tick(app: &tauri::AppHandle) {
         if let Ok(mut p) = state.pending_job.lock() {
             *p = Some((job_id.clone(), hotel_id.clone()));
         }
+        // 标记本轮为后台自动采集：采集完成后静默收尾（不弹主窗口、不打扰用户）
+        if let Ok(mut a) = state.auto_collect.lock() {
+            *a = true;
+        }
     }
 
     // 4) 导航到详情页并触发采集
@@ -1399,6 +1445,9 @@ fn ctrip_schedule_tick(app: &tauri::AppHandle) {
         if let Some(state) = app.try_state::<CollectorState>() {
             if let Ok(mut p) = state.pending_job.lock() {
                 *p = None;
+            }
+            if let Ok(mut a) = state.auto_collect.lock() {
+                *a = false;
             }
         }
         let _ = sched_http(
@@ -1427,6 +1476,9 @@ fn ctrip_schedule_tick(app: &tauri::AppHandle) {
             if let Some(state) = app.try_state::<CollectorState>() {
                 if let Ok(mut p) = state.pending_job.lock() {
                     *p = None;
+                }
+                if let Ok(mut a) = state.auto_collect.lock() {
+                    *a = false;
                 }
             }
             logging::warn(&format!("[sched] 采集超时 job={job_id}"));
@@ -1468,6 +1520,9 @@ fn ctrip_schedule_tick(app: &tauri::AppHandle) {
             if let Some(state) = app.try_state::<CollectorState>() {
                 if let Ok(mut p) = state.pending_job.lock() {
                     *p = None;
+                }
+                if let Ok(mut a) = state.auto_collect.lock() {
+                    *a = false;
                 }
             }
             let msg = if collect_status == "need_login" {
@@ -1516,7 +1571,19 @@ fn spawn_ctrip_scheduler_loop(app: tauri::AppHandle) {
     });
 }
 
+// 用户主动打开：可见窗口，聚焦
 fn open_ctrip_window(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    open_ctrip_window_impl(app, true)?;
+    if let Some(win) = app.get_webview_window("ctrip-browser") {
+        let _ = win.set_focus();
+    }
+    Ok(())
+}
+
+fn open_ctrip_window_impl(
+    app: &tauri::AppHandle,
+    visible: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     // 打开携程首页而不是 /user/login：登录页无论是否已登录都会显示登录表单，
     // 会让用户误以为掉登录态。首页能正确反映真实登录状态（显示“尊敬的会员”）。
     let url = "https://hotels.ctrip.com/".parse()?;
@@ -1540,7 +1607,7 @@ fn open_ctrip_window(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::E
             .title("携程浏览器")
             .inner_size(1180.0, 820.0)
             .data_directory(profile_dir)
-            .visible(true)
+            .visible(visible)
             .additional_browser_args(CTRIP_WEBVIEW_ARGS)
             .initialization_script(include_str!("../ctrip-collector.js"))
             .on_page_load(|window, payload| {
@@ -1583,7 +1650,9 @@ fn open_ctrip_window(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::E
                 tauri::webview::NewWindowResponse::Deny
             })
             .build()?;
-    let _ = _window.set_focus();
+    if visible {
+        let _ = _window.set_focus();
+    }
     Ok(())
 }
 
@@ -1598,6 +1667,7 @@ pub fn run() {
             last_url: Mutex::new(String::new()),
             pending_job: Mutex::new(None),
             ctrip_state: Mutex::new(None),
+            auto_collect: Mutex::new(false),
         })
         .setup(|app| {
             // 日志尽早初始化，保证 panic hook 在后续所有逻辑之前就位

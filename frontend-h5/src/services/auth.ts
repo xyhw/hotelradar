@@ -1,6 +1,6 @@
 import http from './http'
 import { getStoredAuthToken, saveAuthToken, clearAuthToken, saveUserId } from '../../../shared/authToken.mjs'
-import { isDesktopApp, cloudApiBase, saveUploadSettings, clearUploadSettingsToken, openCtripBrowser } from './desktop'
+import { isDesktopApp, cloudApiBase, saveUploadSettings, clearUploadSettingsToken } from './desktop'
 
 export type LoginPayload = {
   username: string
@@ -33,8 +33,6 @@ async function syncDesktopAuth(user?: { _id?: string; id?: string }) {
   if (!token) return
   try {
     await saveUploadSettings(cloudApiBase(), token, String(userId))
-    // 登录后自动打开携程浏览器首页（新用户可立即扫码登录携程；已登录则无副作用）
-    try { await openCtripBrowser() } catch {}
   } catch (e) {
     // 写 Rust 失败不阻断登录；页面会提示用户到“本地携程采集”页重新保存
     console.warn('[desktop] 写入云端连接配置失败:', (e as any)?.message || e)
