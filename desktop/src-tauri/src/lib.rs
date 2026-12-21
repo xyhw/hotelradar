@@ -338,7 +338,7 @@ fn enqueue_outbox(path: &std::path::Path, kind: &str, body: &serde_json::Value) 
 }
 
 enum PostOutcome {
-    Synced(String),
+    Synced,
     Permanent(String),
     Retryable(String),
 }
@@ -359,12 +359,7 @@ fn post_collect_item(base: &str, token: &str, body: &serde_json::Value) -> PostO
             let status = response.status();
             let value: serde_json::Value = response.json().unwrap_or_else(|_| serde_json::json!({}));
             if status.is_success() {
-                let message = if value.get("duplicate") == Some(&serde_json::Value::Bool(true)) {
-                    "已同步，本次为重复采集"
-                } else {
-                    "采集成功，已同步至 HotelRadar"
-                };
-                PostOutcome::Synced(message.to_string())
+                PostOutcome::Synced
             } else {
                 let message = value.get("error").and_then(|v| v.as_str()).unwrap_or("上传失败").to_string();
                 let code = status.as_u16();
@@ -410,7 +405,7 @@ fn sync_outbox_core(db_path: &std::path::Path, settings: &UploadSettings) -> Res
             }
         };
         match post_collect_item(&base, &settings.token, &body) {
-            PostOutcome::Synced(_) => {
+            PostOutcome::Synced => {
                 logging::info(&format!("采集同步成功 id={id}"));
                 conn.execute("UPDATE outbox SET status='synced', last_error=NULL, attempts=attempts+1, last_attempt_at=?1 WHERE id=?2", params![now_millis(), id]).ok();
                 summary.synced += 1;
@@ -548,7 +543,7 @@ async fn collect_ctrip_current_hotel(
         // 注意：此处处于 async 命令的线程（tokio worker）；sched_http 用 reqwest::blocking，
         // 必须放到 spawn_blocking，否则会 panic（Cannot drop a runtime in a context where blocking is not allowed）。
         let job_id_c = job_id.clone();
-        let status_c = status.clone();
+        let status_c = status;
         let message_c = message.clone();
         let last_err = last_error_text.clone();
         let _ = tauri::async_runtime::spawn_blocking(move || {
