@@ -36,6 +36,7 @@ const route = useRoute()
 const router = useRouter()
 const desktop = isDesktopApp()
 let unlistenCollected: any = null
+let unlistenLoginExpired: any = null
 
 onMounted(async () => {
   if (!desktop) return
@@ -50,9 +51,21 @@ onMounted(async () => {
         window.dispatchEvent(new CustomEvent('hr-collect-notice', { detail: msg }))
       }
     })
+    unlistenLoginExpired = await listen('hotelradar-ctrip-login-expired', (event: any) => {
+      const msg = event?.payload?.message || '携程登录已失效，请重新登录携程后再采集'
+      try { sessionStorage.setItem('hr-ctrip-login-expired', msg) } catch {}
+      if (router.currentRoute.value.path !== '/ctrip-local') {
+        router.replace('/ctrip-local')
+      } else {
+        window.dispatchEvent(new CustomEvent('hr-ctrip-login-expired', { detail: msg }))
+      }
+    })
   } catch {}
 })
-onUnmounted(() => { if (unlistenCollected) unlistenCollected() })
+onUnmounted(() => {
+  if (unlistenCollected) unlistenCollected()
+  if (unlistenLoginExpired) unlistenLoginExpired()
+})
 const navigation = [
   { path: '/', label: '首页', symbol: '⌂' },
   { path: '/hotel', label: '我的酒店', symbol: '▦' },

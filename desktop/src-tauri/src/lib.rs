@@ -34,6 +34,8 @@ struct CollectorState {
     // 携程页面最近上报的状态（登录态/是否详情页/是否有采集按钮），供调度器决策。
     ctrip_state: Mutex<Option<serde_json::Value>>,
     // 当前这一轮采集是否为“后台自动采集”（调度器驱动）：自动采集完成后静默收尾，
+    // 最近一次已知登录态（true=已登录 / false=未登录 / None=未知）：用于“刚失效”时只提醒一次并落盘。
+    last_logged_in: Mutex<Option<bool>>,
     // 不弹主窗口、不打扰用户可见的携程窗口。
     auto_collect: Mutex<bool>,
 }
@@ -822,10 +824,55 @@ fn ctrip_report_state(
     }
     if let Some(st) = app.try_state::<CollectorState>() {
         if let Ok(mut s) = st.ctrip_state.lock() {
-            *s = Some(state);
+            *s = Some(state.clone());
+        }
+        // 登录态管理：把“真登录 vs 未登录”落盘到本地 login-state.json，并在“由登录转为未登录”
+        // （携程服务端把 cticket 作废）时向主窗口发一次提醒，让用户明确去重新登录，而不是静默变未登录。
+        let logged_in = state
+            .get("loggedIn")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let on_detail_or_home = state
+            .get("onCtrip")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let prev = st.last_logged_in.lock().ok().map(|v| *v).unwrap_or(None);
+        // 仅在携程页面（能判断登录态）时更新状态
+        if on_detail_or_home {
+            if let Ok(mut p) = st.last_logged_in.lock() {
+                *p = Some(logged_in);
+            }
+            // 落盘（供后续读取/排障）
+            persist_ctrip_login_state(&app, logged_in);
+            // 由“已登录”转为“未登录” → 提醒一次
+            if prev == Some(true) && !logged_in {
+                let _ = app.emit_to(
+                    "main",
+                    "hotelradar-ctrip-login-expired",
+                    serde_json::json!({ "message": "携程登录已失效，请重新登录携程后再采集" }),
+                );
+                logging::warn("[ctrip] 登录态由已登录转为未登录，已提醒用户重新登录");
+            }
         }
     }
     Ok(())
+}
+
+// 把携程登录态写入本机 login-state.json（按用户隔离；失败不影响主流程）
+fn persist_ctrip_login_state(app: &tauri::AppHandle, logged_in: bool) {
+    let Ok(dir) = app.path().app_local_data_dir() else { return };
+    let user_id = read_upload_settings(app)
+        .and_then(|s| s.user_id)
+        .and_then(|u| sanitize_user_id(&u))
+        .unwrap_or_else(|| "unknown".to_string());
+    let path = dir.join(format!("login-state-{user_id}.json"));
+    let body = serde_json::json!({
+        "loggedIn": logged_in,
+        "checkedAt": now_millis(),
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&body) {
+        let _ = std::fs::write(path, text);
+    }
 }
 
 #[tauri::command]
@@ -1668,6 +1715,7 @@ pub fn run() {
             pending_job: Mutex::new(None),
             ctrip_state: Mutex::new(None),
             auto_collect: Mutex::new(false),
+            last_logged_in: Mutex::new(None),
         })
         .setup(|app| {
             // 日志尽早初始化，保证 panic hook 在后续所有逻辑之前就位

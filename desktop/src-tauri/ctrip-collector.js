@@ -604,17 +604,27 @@
       const host = location.hostname || '';
       const onCtrip = host.endsWith('ctrip.com');
       const onDetail = /\/hotels?\/\d+/.test(location.pathname);
-      // 登录态粗判：首页出现“尊敬的会员/我的携程/退出”或不存在“登录/注册”入口
-      const bodyText = (document.body && document.body.innerText || '').slice(0, 4000);
-      const hasLoginEntry = /登录\s*[|｜/]?\s*注册|立即登录|请登录/.test(bodyText);
-      const hasMember = /尊敬的会员|我的携程|退出登录|个人中心/.test(bodyText);
-      const loggedIn = hasMember || (onCtrip && !hasLoginEntry);
+      // 登录态判定：优先用携程 SSR 的 isLogin 字段（最可靠——头部“登录/注册”字样在
+      // WebView2 里即使已登录也可能显示，不能据此判未登录）。读不到再用正文兜底。
+      let loggedIn = false;
+      let loginKnown = false;
+      try {
+        const isLogin = window.__NEXT_DATA__?.props?.pageProps?.isLogin;
+        if (typeof isLogin === 'boolean') { loggedIn = isLogin; loginKnown = true; }
+      } catch {}
+      if (!loginKnown) {
+        const bodyText = (document.body && document.body.innerText || '').slice(0, 4000);
+        const hasMember = /尊敬的会员|我的携程|退出登录|个人中心/.test(bodyText);
+        // 注意：不再因出现“登录”二字就判未登录（携程头部常驻登录入口，会误判）。
+        loggedIn = hasMember;
+      }
       const btn = document.getElementById('hr-collector-button');
       invoke('ctrip_report_state', { state: {
         url: location.href,
         onCtrip,
         onDetail,
         loggedIn,
+        loginKnown,
         hasButton: !!btn,
         busy: !!(btn && btn.dataset.busy === '1'),
         readyState: document.readyState,

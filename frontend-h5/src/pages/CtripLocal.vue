@@ -1,5 +1,13 @@
 <template>
   <div class="page local-page">
+    <div v-if="loginExpired" class="login-expired-card">
+      <div class="expired-body">
+        <strong>携程登录已失效</strong>
+        <span>检测到当前账号的携程登录态已失效（携程侧会话过期），采不到价格。请重新登录携程后再采集。</span>
+      </div>
+      <button class="expired-btn" type="button" :disabled="opening" @click="reloginCtrip">{{ opening ? '正在打开…' : '重新登录携程' }}</button>
+      <button class="expired-close" type="button" @click="dismissLoginExpired">×</button>
+    </div>
     <div v-if="notice" class="collect-notice">
       <span class="notice-icon">✓</span>
       <div class="notice-body"><strong>采集成功</strong><span>{{ notice }}</span></div>
@@ -162,6 +170,7 @@ const detailVisible = ref(false)
 const detail = ref<any>(null)
 const detailRooms = ref<any[]>([])
 const notice = ref('')
+const loginExpired = ref(false)
 const ctripLink = ref('')
 const addingCtrip = ref(false)
 let timer: any = null
@@ -170,6 +179,12 @@ function showNotice(msg: string) {
   notice.value = msg
   setTimeout(() => { if (notice.value === msg) notice.value = '' }, 8000)
 }
+function dismissLoginExpired() { loginExpired.value = false }
+async function reloginCtrip() {
+  loginExpired.value = false
+  await openBrowser()
+}
+function onLoginExpired(e: any) { loginExpired.value = true; showNotice((e && e.detail) || '携程登录已失效，请重新登录') }
 function onCollectNotice(e: any) { showNotice((e && e.detail) || '采集成功，已同步至 HotelRadar') }
 
 async function showDetail(id: string) {
@@ -299,15 +314,25 @@ onMounted(() => {
   try {
     const pendingNotice = sessionStorage.getItem('hr-collect-notice')
     if (pendingNotice) { showNotice(pendingNotice); sessionStorage.removeItem('hr-collect-notice') }
+    const pendingExpired = sessionStorage.getItem('hr-ctrip-login-expired')
+    if (pendingExpired) { loginExpired.value = true; sessionStorage.removeItem('hr-ctrip-login-expired') }
   } catch {}
   window.addEventListener('hr-collect-notice', onCollectNotice as any)
+  window.addEventListener('hr-ctrip-login-expired', onLoginExpired as any)
   timer = setInterval(() => { refreshStats(); loadCollections() }, 60000)
 })
-onUnmounted(() => { if (timer) clearInterval(timer); window.removeEventListener('hr-collect-notice', onCollectNotice as any) })
+onUnmounted(() => { if (timer) clearInterval(timer); window.removeEventListener('hr-collect-notice', onCollectNotice as any); window.removeEventListener('hr-ctrip-login-expired', onLoginExpired as any) })
 </script>
 
 <style scoped>
 .local-page { padding-top: 24px; }
+.login-expired-card { position: relative; display: flex; align-items: center; gap: 14px; margin-bottom: 16px; padding: 14px 18px; border-radius: 12px; background: #fff7ed; border: 1px solid #fdba74; }
+.login-expired-card .expired-body { flex: 1; display: flex; flex-direction: column; gap: 3px; }
+.login-expired-card .expired-body strong { color: #b45309; font-size: 15px; }
+.login-expired-card .expired-body span { color: #92400e; font-size: 13px; line-height: 1.5; }
+.expired-btn { flex: 0 0 auto; padding: 9px 16px; border: 0; border-radius: 9px; background: #ea580c; color: #fff; font-weight: 600; cursor: pointer; }
+.expired-btn:disabled { opacity: .6; cursor: default; }
+.expired-close { flex: 0 0 auto; border: 0; background: transparent; font-size: 20px; color: #b45309; cursor: pointer; line-height: 1; }
 .collect-notice { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; padding: 14px 18px; border-radius: 12px; background: #e7f8ee; border: 1px solid #a7f3c9; }
 .notice-icon { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; background: #16a34a; color: #fff; font-weight: 700; flex-shrink: 0; }
 .notice-body { flex: 1; display: flex; flex-direction: column; gap: 3px; }
