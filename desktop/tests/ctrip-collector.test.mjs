@@ -62,8 +62,9 @@ function createHarness({ dateLabels = [], roomBody = '', href = 'https://hotels.
   }
   runInNewContext(script, context)
   const panel = elements.get('hr-collector-panel')
-  const status = panel.children[1]
-  const button = panel.children[3]
+  const findById = (id) => panel.children.find((child) => child.id === id)
+  const status = findById('hr-collector-status')
+  const button = findById('hr-collector-button')
   return { window, status, button, invocations }
 }
 
@@ -118,4 +119,35 @@ test('shows live progress on the button while collecting and submits once', asyn
   await pending
   assert.equal(invocations.length, 1)
   assert.match(button.textContent, /已同步/)
+})
+
+test('未加店时（HOTEL_NOT_MONITORED）展示“加入我的酒店并采集”按钮，点击后先加店再重新采集', async () => {
+  // 第 1 次 collect 返回未加店；加店后第 2 次 collect 返回成功
+  let collectCalls = 0
+  const invocations = []
+  const { button, status, window } = (() => {
+    const h = createHarness({ roomBody: ROOM_BODY })
+    // 覆盖 invoke：模拟 collect 首次 not-monitored、加店成功后成功
+    h.window.__TAURI_INTERNALS__.invoke = async (...args) => {
+      invocations.push(args)
+      if (args[0] === 'collect_ctrip_current_hotel') {
+        collectCalls += 1
+        if (collectCalls === 1) return { status: 'failed', message: '采集已保存到本地，但云端未接收：请先将当前携程酒店加入我的酒店' }
+        return { status: 'synced', message: '采集成功，已同步至 HotelRadar' }
+      }
+      return { ok: true }
+    }
+    return h
+  })()
+  await window.fetch(ROOM_URL, {})
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  await button.onclick()
+  // 第一次采集后应出现“加入我的酒店并采集”按钮
+  assert.match(button.textContent, /加入我的酒店/)
+  assert.equal(button.disabled, false)
+  // 点击“加入并采集”
+  await button.onclick()
+  assert.ok(invocations.some((a) => a[0] === 'add_ctrip_hotel_to_monitor'), '应调用 add_ctrip_hotel_to_monitor')
+  assert.ok(invocations.some((a) => a[0] === 'collect_ctrip_current_hotel' && a[1].payload.hotelId === '88524337'), '应重新采集同一酒店')
+  assert.equal(collectCalls, 2)
 })

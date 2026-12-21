@@ -13,6 +13,7 @@
                },
     "permissions":  [
                         "allow-collect-ctrip-current-hotel",
+                        "allow-add-ctrip-hotel-to-monitor",
                         "allow-finish-ctrip-collection",
                         "allow-ctrip-report-state"
                     ]

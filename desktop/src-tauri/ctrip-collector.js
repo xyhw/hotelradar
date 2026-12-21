@@ -384,9 +384,37 @@
             setResult(false, '需登录携程 · 登录后点采集');
           } else if (/加入我的酒店|未监控|HOTEL_NOT_MONITORED|先将当前携程酒店/.test(msg)) {
             // 关键体验修复：采集的店还没加入“我的酒店”，云端按 HOTEL_NOT_MONITORED 拒收。
-            // 不再显示含糊的“云端未接收”，而是明确告诉用户去哪加、怎么加。
-            status.textContent = '这家酒店还没加入「我的酒店」。请先在 HotelRadar →「我的酒店」或「本地携程采集」页添加本店后，再回来点采集。';
-            setResult(false, '请先添加本店 · 再加入后采集');
+            // 不再显示含糊的“云端未接收”，而是直接提供“一键加入并采集”按钮，把“添加”和“采集”合成一步。
+            status.textContent = '这家酒店还没加入「我的酒店」。点下方按钮可一键加入并重新采集。';
+            button.dataset.busy = '0';
+            button.disabled = false;
+            button.style.cursor = 'pointer';
+            button.style.background = '#d97706';
+            button.textContent = '＋ 加入我的酒店并采集';
+            button.onclick = async () => {
+              const h = readHotel();
+              if (!h) { status.textContent = '请先打开携程酒店详情页'; return; }
+              if (button.dataset.busy === '1') return;
+              button.dataset.busy = '1';
+              button.disabled = true;
+              button.style.cursor = 'progress';
+              const joinMsg = status.textContent;
+              status.textContent = '正在加入「我的酒店」…';
+              try {
+                const invoke2 = window.__TAURI_INTERNALS__?.invoke;
+                if (!invoke2) throw new Error('本地桥接未就绪');
+                await invoke2('add_ctrip_hotel_to_monitor', { hotelId: h.id, hotelName: h.name, detailUrl: h.url });
+                status.textContent = '已加入「我的酒店」，正在重新采集…';
+                button.dataset.busy = '0';
+                button.onclick = doCollect;
+                await doCollect();
+              } catch (e) {
+                button.dataset.busy = '0';
+                button.disabled = false;
+                button.style.cursor = 'pointer';
+                status.textContent = '加入失败：' + (e && e.message ? e.message : String(e)) + '。' + joinMsg;
+              }
+            };
           } else {
             status.textContent = `云端未接收：${msg}`;
             setResult(false, '采集失败 · 点击重试');

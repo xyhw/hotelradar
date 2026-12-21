@@ -3,6 +3,7 @@ fn main() {
         tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
             "open_ctrip_browser",
             "collect_ctrip_current_hotel",
+            "add_ctrip_hotel_to_monitor",
             "save_upload_settings",
             "desktop_api_request",
             "local_store_set",

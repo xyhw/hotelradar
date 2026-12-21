@@ -743,6 +743,70 @@ async fn collect_ctrip_current_hotel(
     Ok(serde_json::json!({ "status": status, "message": message, "outboxId": outbox_id }))
 }
 
+// 采集面板检测到“该店还没加入我的酒店”时，一键加入：由 ctrip-browser 窗口发起，
+// 读取当前酒店 ID/名称，调用云端 POST /api/hotels/monitor（providerId=ctrip），
+// 成功返回后用户可立即再点采集（此时采集就会同步成功）。幂等：已存在则视为成功。
+#[tauri::command]
+async fn add_ctrip_hotel_to_monitor(
+    app: tauri::AppHandle,
+    caller: tauri::WebviewWindow,
+    hotel_id: String,
+    hotel_name: String,
+    detail_url: String,
+) -> Result<serde_json::Value, String> {
+    if caller.label() != "ctrip-browser" {
+        return Err("请在携程浏览器中操作".to_string());
+    }
+    let hid = hotel_id.trim();
+    if hid.is_empty() || !hid.chars().all(|c| c.is_ascii_digit()) {
+        return Err("无法识别当前酒店 ID".to_string());
+    }
+    let settings = read_upload_settings(&app)
+        .ok_or_else(|| "请先在本地采集中心登录 HotelRadar".to_string())?;
+    let base = settings.api_base.trim_end_matches('/').to_string();
+    let url = format!("{base}/api/hotels/monitor");
+    if !is_allowed_api_base(&url) {
+        return Err("云端地址无效".to_string());
+    }
+    let name = if hotel_name.trim().is_empty() {
+        format!("携程酒店 {hid}")
+    } else {
+        hotel_name.trim().to_string()
+    };
+    let body = serde_json::json!({
+        "providerId": "ctrip",
+        "providerHotelId": hid,
+        "name": name,
+        "detailUrl": detail_url,
+    });
+    // 注意：本函数是 async 命令，运行在 tokio worker 上，必须用异步 reqwest::Client，
+    // 不能用 blocking 客户端（sched_http），否则会 panic/卡死。
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .post(&url)
+        .bearer_auth(&settings.token)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let value: serde_json::Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
+    if !status.is_success() {
+        let msg = value
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("加入失败")
+            .to_string();
+        logging::warn(&format!("一键加入我的酒店失败 hotelId={hid}: HTTP{} {msg}", status.as_u16()));
+        return Err(msg);
+    }
+    logging::info(&format!("一键加入我的酒店成功 hotelId={hid}"));
+    Ok(serde_json::json!({ "ok": true, "item": value.get("item").cloned().unwrap_or(serde_json::Value::Null) }))
+}
+
 // 采集面板在向用户展示“采集成功”倒计时结束后调用：回主界面并关闭携程窗口
 #[tauri::command]
 fn ctrip_report_state(
@@ -1556,6 +1620,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             open_ctrip_browser,
             collect_ctrip_current_hotel,
+            add_ctrip_hotel_to_monitor,
             save_upload_settings,
             desktop_api_request,
             outbox_sync,
