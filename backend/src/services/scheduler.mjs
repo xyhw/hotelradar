@@ -143,8 +143,13 @@ export function getSchedulerMetrics() {
 }
 
 export function startScheduler() {
-  // 每10分钟检查一次，由套餐配置决定是否真正触发
-  cron.schedule('*/10 * * * *', async () => {
+  // 默认每10分钟检查一次，由套餐配置决定是否真正触发
+  // 可用 SCHEDULER_CHECK_CRON 覆盖（测试/演示时设为 '*' 秒级或更短周期，避免等待）
+  const checkCron = process.env.SCHEDULER_CHECK_CRON || '*/10 * * * *';
+  if (!cron.validate(checkCron)) {
+    console.warn(`[scheduler] 非法 SCHEDULER_CHECK_CRON=${checkCron}，回退默认 */10 * * * *`);
+  }
+  cron.schedule(cron.validate(checkCron) ? checkCron : '*/10 * * * *', async () => {
     if (schedulerRunning) {
       console.warn('[scheduler] 上一轮尚未结束，跳过本轮');
       return;

@@ -53,10 +53,15 @@ test('getScrapeIntervalMinAsync 接受 entitlements 对象（用其 monitorInter
 test('checkScrapeWindowAsync 支持传入 entitlements（按套餐窗口判定）', async () => {
   // start===end 视为禁用窗口 → 永不暂停
   const noWindow = { scrapeWindowStart: 0, scrapeWindowEnd: 0, scrapeWindow2Start: 0, scrapeWindow2End: 0 };
-  assert.equal(await checkScrapeWindowAsync(noWindow), true);
+  assert.equal(await checkScrapeWindowAsync(noWindow, 3), true);
   // 全时段暂停（0..23 点全覆盖；end 为开区间，故用 24 确保 23 点也命中）→ 返回 false
   const always = { scrapeWindowStart: 0, scrapeWindowEnd: 24, scrapeWindow2Start: 0, scrapeWindow2End: 0 };
-  assert.equal(await checkScrapeWindowAsync(always), false);
+  assert.equal(await checkScrapeWindowAsync(always, 23), false, '23 点也应命中全时段暂停');
+  assert.equal(await checkScrapeWindowAsync(always, 0), false);
+  // 窗口内/外边界：夜间 2-6、上午 8-12，注入固定小时避免依赖真实时间
+  const dayPlan = { scrapeWindowStart: 2, scrapeWindowEnd: 6, scrapeWindow2Start: 8, scrapeWindow2End: 12 };
+  assert.equal(await checkScrapeWindowAsync(dayPlan, 3), false, '03:00 在夜间停采窗口');
+  assert.equal(await checkScrapeWindowAsync(dayPlan, 13), true, '13:00 不在任一停采窗口');
 });
 
 test('scheduler 源码：不再用原始 user.plan 直读间隔，且走 getUserEntitlements', () => {

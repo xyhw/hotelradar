@@ -2,6 +2,7 @@
 // 云端"深度端到端"测试：真实搜索 → 加真实酒店触发真实抓取 → 轮询任务 → 竞争圈/告警/AI/报表。
 // 仅建 1 个测试用户、加 1 家真实酒店（单店抓取，可控）；末尾打印清理 SQL。
 import { randomBytes } from 'node:crypto';
+import { autoCleanupHint } from './lib/remote.mjs';
 
 const BASE = (process.env.BASE_URL || 'http://113.44.133.77:3000').replace(/\/$/, '');
 const stamp = Date.now().toString(36) + randomBytes(2).toString('hex');
@@ -128,9 +129,7 @@ async function main() {
 }
 
 async function cleanup() {
-  // 通过一个临时登录删除酒店（用户留给 SSH 统一清理）
-  console.log(`\n清理建议（SSH）：`);
-  console.log(`ssh root@113.44.133.77 "docker exec hotelradar-pg-min psql -U hotelradar -d hotelradar -c \\"delete from scrape_records where user_id in (select _id from users where username='${USERNAME}'); delete from scrape_jobs where user_id in (select _id from users where username='${USERNAME}'); delete from monitor_lists where user_id in (select _id from users where username='${USERNAME}'); delete from alert_rules where user_id in (select _id from users where username='${USERNAME}'); delete from users where username='${USERNAME}';\\""`);
+  autoCleanupHint(USERNAME);
 }
 function finish() {
   console.log(`\n=== 结果：PASS ${pass} / FAIL ${fail} / 共 ${pass + fail} ===`);

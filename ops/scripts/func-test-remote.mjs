@@ -10,6 +10,7 @@
 // 用法：
 //   BASE_URL=http://113.44.133.77:3000 node ops/scripts/func-test-remote.mjs
 import { randomBytes } from 'node:crypto';
+import { autoCleanupHint } from './lib/remote.mjs';
 
 const BASE = (process.env.BASE_URL || 'http://113.44.133.77:3000').replace(/\/$/, '');
 const stamp = Date.now().toString(36) + randomBytes(2).toString('hex');
@@ -165,7 +166,7 @@ async function main() {
 
   console.log(`\n=== 结果：PASS ${pass} / FAIL ${fail} / 共 ${pass + fail} ===`);
   console.log(`测试用户：${USERNAME}  (id=${userId || 'n/a'})`);
-  console.log(`清理建议：ssh root@113.44.133.77 "docker exec hotelradar-pg-min psql -U hotelradar -d hotelradar -c \\"delete from monitor_lists where user_id in (select id from users where username='${USERNAME}'); delete from alert_rules where user_id in (select id from users where username='${USERNAME}'); delete from users where username='${USERNAME}';\\""`);
+  autoCleanupHint(USERNAME);
   if (fail > 0) process.exitCode = 1;
 }
 

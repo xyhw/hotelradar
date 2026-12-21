@@ -6,6 +6,7 @@
 //   4) 验证：201、summary(房型数/minPrice/checkIn)、幂等重复、详情可读、未监控酒店 409、登录墙 409、日期/URL 校验 400
 // 仅建 1 用户 + 1 酒店，末尾打印清理 SQL。
 import { randomBytes } from 'node:crypto';
+import { autoCleanupHint } from './lib/remote.mjs';
 
 const BASE = (process.env.BASE_URL || 'http://113.44.133.77:3000').replace(/\/$/, '');
 const stamp = Date.now().toString(36) + randomBytes(2).toString('hex');
@@ -133,7 +134,7 @@ async function main() {
 
   console.log(`\n=== 结果：PASS ${pass} / FAIL ${fail} / 共 ${pass + fail} ===`);
   console.log(`测试用户：${USERNAME}`);
-  console.log(`清理：ssh root@113.44.133.77 "docker exec hotelradar-pg-min psql -U hotelradar -d hotelradar -c \\"delete from scrape_records where user_id in (select _id from users where username='${USERNAME}'); delete from monitor_lists where user_id in (select _id from users where username='${USERNAME}'); delete from alert_rules where user_id in (select _id from users where username='${USERNAME}'); delete from users where username='${USERNAME}';\\""`);
+  autoCleanupHint(USERNAME);
   if (fail > 0) process.exitCode = 1;
 }
 main().catch((e) => { console.error('FATAL', e); process.exitCode = 2; });

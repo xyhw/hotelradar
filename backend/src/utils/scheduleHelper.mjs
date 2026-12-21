@@ -28,13 +28,15 @@ async function getCfg(key) {
 // 暂停窗口检查。
 // - 传入 entitlements（套餐权益）时：窗口取自该用户套餐定义（单一源，支持按档差异化）。
 // - 未传入时：回退全局 SystemConfig（兼容旧调用点/脚本）。
-export async function checkScrapeWindowAsync(entitlements = null) {
+export async function checkScrapeWindowAsync(entitlements = null, nowHour = undefined) {
+  // nowHour 可显式注入，便于测试不受真实墙上时间影响；缺省取本机当前小时。
+  const hour = Number.isInteger(nowHour) ? nowHour : dayjs().hour();
   if (entitlements) {
     const windows = [
       { start: Number(entitlements.scrapeWindowStart), end: Number(entitlements.scrapeWindowEnd) },
       { start: Number(entitlements.scrapeWindow2Start), end: Number(entitlements.scrapeWindow2End) },
     ];
-    return !isInScrapePause(dayjs().hour(), windows);
+    return !isInScrapePause(hour, windows);
   }
   // 双停采窗口（2026-11-08）：夜间 02-06 + 上午 08-12（酒店下午退房、房态退房后才更新，
   // 上午采集性价比低——实测 19% 采集量仅换 4% 价格 + 8% 房态信息）。
@@ -47,12 +49,13 @@ export async function checkScrapeWindowAsync(entitlements = null) {
     { start: cfgs[0], end: cfgs[1] },
     { start: cfgs[2], end: cfgs[3] },
   ];
-  return !isInScrapePause(dayjs().hour(), windows);
+  return !isInScrapePause(hour, windows);
 }
 
 // 同步版本（兜底用默认值，scheduler 首次加载时用）
-export function checkScrapeWindow() {
-  return !isInScrapePause(dayjs().hour(), [
+export function checkScrapeWindow(nowHour = undefined) {
+  const hour = Number.isInteger(nowHour) ? nowHour : dayjs().hour();
+  return !isInScrapePause(hour, [
     { start: DEFAULTS.scrape_window_start, end: DEFAULTS.scrape_window_end },
     { start: DEFAULTS.scrape_window2_start, end: DEFAULTS.scrape_window2_end },
   ]);

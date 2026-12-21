@@ -4,6 +4,7 @@
 //   监控详情 → 竞争圈对比 → 预警中心 → AI 建议 → 套餐/积分 → 我的 → 免费档门控
 // 只建 1 个测试用户 + 1 家真实酒店；末尾打印清理 SQL。
 import { randomBytes } from 'node:crypto';
+import { autoCleanupHint } from './lib/remote.mjs';
 
 const BASE = (process.env.BASE_URL || 'http://113.44.133.77:3000').replace(/\/$/, '');
 const stamp = Date.now().toString(36) + randomBytes(2).toString('hex');
@@ -152,7 +153,7 @@ async function main() {
 function finish() {
   console.log(`\n=== 结果：PASS ${pass} / FAIL ${fail} / 共 ${pass + fail} ===`);
   console.log(`测试用户：${USERNAME}`);
-  console.log(`清理：ssh root@113.44.133.77 "docker exec hotelradar-pg-min psql -U hotelradar -d hotelradar -c \\"delete from scrape_records where user_id in (select _id from users where username='${USERNAME}'); delete from monitor_lists where user_id in (select _id from users where username='${USERNAME}'); delete from alert_rules where user_id in (select _id from users where username='${USERNAME}'); delete from users where username='${USERNAME}';\\""`);
+  autoCleanupHint(USERNAME);
   if (fail > 0) process.exitCode = 1;
 }
 main().catch((e) => { console.error('FATAL', e); process.exitCode = 2; });
