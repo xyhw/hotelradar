@@ -1,7 +1,0 @@
-fix(desktop): accurate ctrip login detection + expiry notice; correct root-cause
-
-根因修正（实证）：账号携程登录态其实有效（可直接采集成功、isLogin=true、cticket 未过期）；首页头部"登录/注册"字样在 WebView2 中是误导性渲染，并非真掉登录。之前真掉登录是后台调度抢占可见窗口所致（已修复：可见即跳过）。
-
-- 采集脚本登录态判定改为以 __NEXT_DATA__.props.pageProps.isLogin 为准，不再因头部出现"登录"字样误判未登录
-- Rust ctrip_report_state：登录态落盘 login-state-uid.json；由已登录转未登录时向主窗口发一次 hotelradar-ctrip-login-expired 事件
-- H5：App.vue 监听该事件；本地携程采集页显示"携程登录已失效，请重新登录"横幅 + 一键重登
