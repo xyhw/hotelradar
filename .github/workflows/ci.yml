@@ -43,6 +43,8 @@ jobs:
         env:
           MONGOMS_DISABLE_POSTINSTALL: "1"
         run: npm ci
+      - name: Syntax check (node --check, lightweight lint)
+        run: npm run check:syntax
       - name: Run tests (reuse service MongoDB)
         run: npm test
 
@@ -82,6 +84,8 @@ jobs:
         env:
           MONGOMS_DISABLE_POSTINSTALL: "1"
         run: npm ci
+      - name: Syntax check (node --check, lightweight lint)
+        run: npm run check:syntax
       - name: Load PostgreSQL schema
         run: |
           PGPASSWORD=ci_pass psql -h 127.0.0.1 -p 54329 -U hotelradar -d hotelradar_test -f src/db/postgres/schema.sql
@@ -141,3 +145,10 @@ jobs:
           cache-dependency-path: desktop/package-lock.json
       - run: npm ci
       - run: npm test
+      - name: Install Rust toolchain (rustfmt)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Rust format check (cargo fmt --check)
+        working-directory: desktop/src-tauri
+        run: cargo fmt --check

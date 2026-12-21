@@ -17,7 +17,8 @@ pub fn acquire() -> bool {
     }
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, utype: u32) -> i32;
+        fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, utype: u32)
+        -> i32;
     }
 
     const ERROR_ALREADY_EXISTS: u32 = 183;
@@ -25,7 +26,9 @@ pub fn acquire() -> bool {
     const MB_ICONINFORMATION: u32 = 0x40;
 
     // 含 Local\ 前缀：限定在当前登录会话内，多用户/远程桌面下互不影响
-    let name: Vec<u16> = "Local\\HotelRadar.Desktop.SingleInstance\0".encode_utf16().collect();
+    let name: Vec<u16> = "Local\\HotelRadar.Desktop.SingleInstance\0"
+        .encode_utf16()
+        .collect();
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     if handle.is_null() {
         // 创建失败时不阻塞启动（宁可多开，也不要开不了）
@@ -36,7 +39,14 @@ pub fn acquire() -> bool {
             .encode_utf16()
             .collect();
         let caption: Vec<u16> = "HotelRadar\0".encode_utf16().collect();
-        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_OK | MB_ICONINFORMATION) };
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                caption.as_ptr(),
+                MB_OK | MB_ICONINFORMATION,
+            )
+        };
         return false;
     }
     // 句柄故意泄漏到进程结束，由内核回收；这样锁在整个进程生命周期内都有效
@@ -54,7 +64,9 @@ mod tests {
     // 影响其他测试。改为验证互斥体名称编码符合预期（非空、以 NUL 结尾）。
     #[test]
     fn mutex_name_is_well_formed() {
-        let name: Vec<u16> = "Local\\HotelRadar.Desktop.SingleInstance\0".encode_utf16().collect();
+        let name: Vec<u16> = "Local\\HotelRadar.Desktop.SingleInstance\0"
+            .encode_utf16()
+            .collect();
         assert_eq!(*name.last().unwrap(), 0u16);
         assert!(name.len() > 10);
     }

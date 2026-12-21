@@ -72,7 +72,10 @@ pub fn init(dir: PathBuf) {
         };
         let thread = std::thread::current();
         let name = thread.name().unwrap_or("unnamed");
-        write_line("ERROR", &format!("PANIC at {location} | thread={name} | {message}"));
+        write_line(
+            "ERROR",
+            &format!("PANIC at {location} | thread={name} | {message}"),
+        );
         // 仍调用默认 hook，保留控制台输出（开发时可见）
         default_hook(info);
     }));
@@ -86,7 +89,11 @@ pub fn write_line(level: &str, message: &str) {
     };
     let path = dir.join(format!("desktop-{}.log", date_part()));
     let line = format!("{} [{}] {}\n", timestamp(), level, message);
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
         let _ = file.write_all(line.as_bytes());
     }
 }
@@ -113,7 +120,14 @@ mod tests {
 
     #[test]
     fn writes_and_appends() {
-        let dir = std::env::temp_dir().join(format!("hr-log-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let dir = std::env::temp_dir().join(format!(
+            "hr-log-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         init(dir.clone());
         info("hello 1");
         write_line("ERROR", "boom 2");

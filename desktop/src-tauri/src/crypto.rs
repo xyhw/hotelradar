@@ -65,14 +65,29 @@ mod platform {
     pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
         let input = blob(plain);
         let entropy = blob(super::ENTROPY);
-        let mut out = DataBlob { cb_data: 0, pb_data: ptr::null_mut() };
+        let mut out = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
         let ok = unsafe {
-            CryptProtectData(&input, ptr::null(), &entropy, ptr::null_mut(), ptr::null_mut(), UI_FORBIDDEN, &mut out)
+            CryptProtectData(
+                &input,
+                ptr::null(),
+                &entropy,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                UI_FORBIDDEN,
+                &mut out,
+            )
         };
         if ok == 0 {
-            return Err(format!("DPAPI 加密失败: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "DPAPI 加密失败: {}",
+                std::io::Error::last_os_error()
+            ));
         }
-        let result = unsafe { std::slice::from_raw_parts(out.pb_data, out.cb_data as usize).to_vec() };
+        let result =
+            unsafe { std::slice::from_raw_parts(out.pb_data, out.cb_data as usize).to_vec() };
         unsafe { LocalFree(out.pb_data as *mut c_void) };
         Ok(result)
     }
@@ -80,14 +95,29 @@ mod platform {
     pub fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
         let input = blob(cipher);
         let entropy = blob(super::ENTROPY);
-        let mut out = DataBlob { cb_data: 0, pb_data: ptr::null_mut() };
+        let mut out = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
         let ok = unsafe {
-            CryptUnprotectData(&input, ptr::null_mut(), &entropy, ptr::null_mut(), ptr::null_mut(), UI_FORBIDDEN, &mut out)
+            CryptUnprotectData(
+                &input,
+                ptr::null_mut(),
+                &entropy,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                UI_FORBIDDEN,
+                &mut out,
+            )
         };
         if ok == 0 {
-            return Err(format!("DPAPI 解密失败（可能换过 Windows 账户或文件被复制）: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "DPAPI 解密失败（可能换过 Windows 账户或文件被复制）: {}",
+                std::io::Error::last_os_error()
+            ));
         }
-        let result = unsafe { std::slice::from_raw_parts(out.pb_data, out.cb_data as usize).to_vec() };
+        let result =
+            unsafe { std::slice::from_raw_parts(out.pb_data, out.cb_data as usize).to_vec() };
         unsafe { LocalFree(out.pb_data as *mut c_void) };
         Ok(result)
     }

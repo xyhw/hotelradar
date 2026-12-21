@@ -64,3 +64,20 @@ npm test
   `pre-<sha>-<ts>` 回滚标签。
 - 调度测试提速：设置 `SCHEDULER_CHECK_CRON='*/1 * * * *'` 可缩短调度检查周期；
   停采窗口判定支持注入小时（`checkScrapeWindowAsync(entitlements, hour)`），不依赖真实时间。
+
+## 静态检查（轻量 lint）
+
+- 后端：`cd backend && npm run check:syntax` —— 对 `backend/src` 全部 `.mjs` 递归 `node --check`
+  （语法/解析层零依赖检查），已接入 CI 的 `backend` 与 `backend-pg` 两个 job。
+- 桌面 Rust：CI 用 `cargo fmt --check`（`desktop/src-tauri`）。本地若报 `cargo-fmt.exe` 缺失，
+  先 `rustup component add rustfmt`；统一格式用 `cargo fmt`。
+
+## 桌面端联调提速（环境变量）
+
+桌面 Tauri 客户端的后台循环间隔均可用环境变量覆盖（缺省为生产值，测试时缩短即可免等待）：
+
+- `HR_CTRIP_SCHED_FIRST_SECS`：调度首次延迟（默认 15s）
+- `HR_CTRIP_SCHED_TICK_SECS`：调度轮询认领间隔（默认 60s）
+- `HR_CTRIP_COLLECT_WAIT_SECS`：采集触发后等待（默认 6s）
+- `HR_OUTBOX_SYNC_SECS`：离线队列同步间隔（默认 20s）
+- `HR_CTRIP_SCHED_PAUSED=1`：暂停本地调度轮询

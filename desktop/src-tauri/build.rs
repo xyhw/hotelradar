@@ -1,6 +1,6 @@
 fn main() {
-    let attributes = tauri_build::Attributes::new().app_manifest(
-        tauri_build::AppManifest::new().commands(&[
+    let attributes =
+        tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
             "open_ctrip_browser",
             "collect_ctrip_current_hotel",
             "save_upload_settings",
@@ -14,7 +14,6 @@ fn main() {
             "outbox_clear_synced",
             "outbox_retry_failed",
             "finish_ctrip_collection",
-        ]),
-    );
+        ]));
     tauri_build::try_build(attributes).expect("failed to build Tauri application")
 }
