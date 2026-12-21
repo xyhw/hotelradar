@@ -37,6 +37,38 @@ test('accepts local room response and persists normalized snapshot', async () =>
   });
 });
 
+test('回写本店坐标：采集带 lat/lng 且本店坐标为空时写入 MonitorList', async () => {
+  let updated = null;
+  const injected = deps({
+    monitorModel: {
+      findOne: () => ({ lean: async () => ({ _id: 'hotel-doc-1', hotelId: 'ctrip:123', providerHotelId: '123', name: '测试酒店', lat: null, lng: null }) }),
+      updateOne: async (filter, update) => { updated = { filter, update }; return { ok: 1 }; },
+    },
+  });
+  await withServer(createDesktopCtripRouter({ deps: injected }), async (base) => {
+    const response = await fetch(`${base}/api/desktop/ctrip/collect`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...payload, lat: 31.23, lng: 121.47 }) });
+    assert.equal(response.status, 201);
+  });
+  assert.ok(updated, '应触发坐标回写 updateOne');
+  assert.equal(updated.update.$set.lat, 31.23);
+  assert.equal(updated.update.$set.lng, 121.47);
+});
+
+test('已有坐标时不覆盖：本店 lat/lng 已存在则跳过回写', async () => {
+  let called = false;
+  const injected = deps({
+    monitorModel: {
+      findOne: () => ({ lean: async () => ({ _id: 'hotel-doc-1', hotelId: 'ctrip:123', providerHotelId: '123', name: '测试酒店', lat: 30.1, lng: 120.2 }) }),
+      updateOne: async () => { called = true; return { ok: 1 }; },
+    },
+  });
+  await withServer(createDesktopCtripRouter({ deps: injected }), async (base) => {
+    const response = await fetch(`${base}/api/desktop/ctrip/collect`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...payload, lat: 31.23, lng: 121.47 }) });
+    assert.equal(response.status, 201);
+  });
+  assert.equal(called, false, '已有坐标时不应更新');
+});
+
 test('rejects a hotel that does not belong to the current user', async () => {
   const injected = deps({ monitorModel: { findOne: () => ({ lean: async () => null }) } });
   await withServer(createDesktopCtripRouter({ deps: injected }), async (base) => {

@@ -51,6 +51,11 @@
         />
       </div>
 
+      <!-- 添加酒店入口（还有可添加名额时，直接显示在当前酒店下方） -->
+      <div v-if="canClaimMore" class="claim-more-row">
+        <van-button size="small" plain type="primary" block @click="goSearchPage">+ 添加酒店</van-button>
+      </div>
+
       <!-- 竞争圈 -->
       <div class="card">
         <CompetitorStrip
@@ -68,11 +73,6 @@
           @all="router.push('/decision')"
           @open="openAlert"
         />
-      </div>
-
-      <!-- 多店入口（hotelLimit>1 才显示） -->
-      <div v-if="canClaimMore" class="claim-more-row">
-        <van-button size="small" plain type="primary" @click="goSearchPage">+ 添加其他酒店</van-button>
       </div>
 
       <van-popup v-model:show="showHotelSelector" position="bottom" round teleport="body" :style="{ maxHeight: '64%' }">

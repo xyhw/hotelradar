@@ -8,13 +8,18 @@
     <section class="local-hero">
       <div class="eyebrow">本地采集中心</div>
       <h1>本地携程采集</h1>
-      <p>在软件内浏览携程，由你的电脑采集酒店价格、房型和库存；数据先存本地轻量数据库，自动同步到云端后继续由现有服务加工、通知和生成报表。</p>
+      <p>先在下方「打开携程浏览器」里<strong>登录你的携程账号</strong>完成绑定，再在同一个携程窗口里搜索并打开目标酒店，点击右下角「采集当前酒店」即可。价格、房型和库存由你的电脑采集，先存本地，自动同步到云端后继续由现有服务加工、通知和生成报表。</p>
+      <ol class="hero-steps">
+        <li><span>1</span>打开携程浏览器并登录携程账号（绑定登录态）</li>
+        <li><span>2</span>在携程窗口搜索并打开目标酒店详情页</li>
+        <li><span>3</span>回到本店页点「采集当前酒店」（需先在「我的酒店」添加本店）</li>
+      </ol>
       <button v-if="desktop" class="browser-button" type="button" :disabled="opening" @click="openBrowser">
         <span class="browser-icon" aria-hidden="true">↗</span>
-        <span><strong>{{ opening ? '正在打开…' : '打开携程浏览器' }}</strong><small>登录、搜索酒店，浏览酒店详情</small></span>
+        <span><strong>{{ opening ? '正在打开…' : '打开携程浏览器并登录携程' }}</strong><small>先登录携程账号完成绑定，再搜索目标酒店</small></span>
       </button>
       <form v-if="desktop" class="settings-form" @submit.prevent="addCtripHotel">
-        <label>添加携程酒店（粘贴携程酒店详情页链接或酒店 ID）<input v-model.trim="ctripLink" placeholder="https://hotels.ctrip.com/hotels/123456.html 或 123456" /></label>
+        <label>添加携程酒店到「我的酒店」（粘贴详情页链接或酒店 ID，采集前需先添加）<input v-model.trim="ctripLink" placeholder="https://hotels.ctrip.com/hotels/123456.html 或 123456" /></label>
         <button type="submit" :disabled="addingCtrip">{{ addingCtrip ? '添加中…' : '添加并打开' }}</button>
       </form>
       <div v-else class="mobile-notice">请使用 Windows 桌面软件执行携程本地采集；你仍可在手机端查看已同步的酒店数据。</div>
@@ -263,6 +268,9 @@ onUnmounted(() => { if (timer) clearInterval(timer); window.removeEventListener(
 h1 { margin: 10px 0; color: #0f172a; font-size: 30px; }
 p { color: #64748b; line-height: 1.7; }
 .local-hero > p { max-width: 660px; font-size: 15px; }
+.hero-steps { margin: 16px 0 4px; padding: 0; list-style: none; display: grid; gap: 8px; max-width: 660px; }
+.hero-steps li { display: flex; align-items: center; gap: 10px; font-size: 14px; color: #334155; }
+.hero-steps li span { flex: 0 0 auto; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: #e8f3ff; color: #0f5ead; font-weight: 700; font-size: 12px; }
 .browser-button { display: flex; gap: 14px; align-items: center; margin-top: 24px; padding: 18px 24px; color: #fff; background: #0f5ead; border: 0; border-radius: 12px; cursor: pointer; box-shadow: 0 8px 18px rgba(15, 94, 173, .24); }
 .browser-button:hover { background: #1989fa; }
 .browser-button:disabled { opacity: .65; }

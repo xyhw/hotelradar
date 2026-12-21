@@ -8,6 +8,23 @@ import { persistLocalCtripScrape, spawnFuture7dJob, spawnCompetitorJob } from '.
 import { normalizeProviderContext } from '../services/providerCatalog.mjs';
 import { parseRoomListResponse } from '../lib/ctrip-browser.mjs';
 
+// 采集成功时回写本店坐标（供竞争圈 geo 候选生成）：仅在当前为空且本次采集有效时写入，避免覆盖已有正确坐标。
+async function backfillHotelCoords(model, hotel, lat, lng) {
+  if (!hotel) return;
+  const hasLat = lat !== null && lat !== undefined && Number.isFinite(Number(lat));
+  const hasLng = lng !== null && lng !== undefined && Number.isFinite(Number(lng));
+  if (!hasLat || !hasLng) return;
+  // 已有有效坐标则不覆盖（注意 null → Number(null)=0 会误判，必须显式判空）
+  const existingLat = hotel.lat !== null && hotel.lat !== undefined && Number.isFinite(Number(hotel.lat));
+  const existingLng = hotel.lng !== null && hotel.lng !== undefined && Number.isFinite(Number(hotel.lng));
+  if (existingLat && existingLng) return;
+  const id = hotel._id || hotel.id;
+  if (!id) return;
+  try {
+    await model.updateOne({ _id: id }, { $set: { lat: Number(lat), lng: Number(lng) } });
+  } catch {}
+}
+
 const payloadSchema = Joi.object({
   idempotencyKey: Joi.string().pattern(/^[A-Za-z0-9_-]{16,128}$/).required(),
   clientInstanceId: Joi.string().pattern(/^[A-Za-z0-9_-]{8,128}$/).required(),
@@ -18,6 +35,8 @@ const payloadSchema = Joi.object({
   detailUrl: Joi.string().uri({ scheme: ['https'] }).max(2000).required(),
   checkIn: Joi.string().pattern(/^\d{4}-\d{2}-\d{2}$/).required(),
   checkOut: Joi.string().pattern(/^\d{4}-\d{2}-\d{2}$/).required(),
+  lat: Joi.number().min(-90).max(90).allow(null),
+  lng: Joi.number().min(-180).max(180).allow(null),
   scrapedAt: Joi.date().iso().required(),
   rooms: Joi.array().items(Joi.object({
     roomType: Joi.string().trim().min(2).max(80).required(),
@@ -70,6 +89,7 @@ export function createDesktopCtripRouter({ deps = {} } = {}) {
       const idempotencyKey = `${req.user._id}:${payload.idempotencyKey}`;
       const existing = await recordModel.findOne({ userId: req.user._id, 'localClient.idempotencyKey': idempotencyKey }).lean();
       if (existing) return res.json({ ok: true, duplicate: true, recordId: existing._id, summary: { roomCount: existing.rooms?.length || 0, minPrice: existing.minPrice, checkIn: existing.checkIn } });
+      await backfillHotelCoords(monitorModel, hotel, payload.lat, payload.lng);
       const saved = await persist({
         user: req.user,
         hotel,
@@ -138,6 +158,7 @@ export function createDesktopCtripRouter({ deps = {} } = {}) {
       }
       const idempotencyKey = `${req.user._id}:${payload.idempotencyKey}`;
       const existing = await recordModel.findOne({ userId: req.user._id, 'localClient.idempotencyKey': idempotencyKey }).lean();
+      await backfillHotelCoords(monitorModel, hotel, payload.lat, payload.lng);
       const saved = existing || await persist({
         user: req.user,
         hotel,

@@ -181,6 +181,26 @@
     const title = document.createElement('strong');
     title.textContent = 'HotelRadar 本地采集';
     title.style.cssText = 'display:block;font-size:18px;color:#0f5ead;margin-bottom:8px';
+    // 顶部流程图：三步引导，用户一眼知道该走哪一步
+    const flow = document.createElement('div');
+    flow.id = 'hr-collector-flow';
+    flow.style.cssText = 'display:flex;flex-direction:column;gap:6px;margin:2px 0 10px;padding:10px;border-radius:10px;background:#f1f7ff;border:1px solid #d6e6fb';
+    const flowSteps = [
+      '① 在右上角登录携程账号',
+      '② 在 HotelRadar「本地携程采集」页粘贴本店链接添加',
+      '③ 回到本页点「采集当前酒店」',
+    ];
+    flowSteps.forEach((text, i) => {
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;align-items:center;gap:7px;font-size:12px;color:#334155;line-height:1.4';
+      const dot = document.createElement('span');
+      dot.style.cssText = 'flex:0 0 auto;width:6px;height:6px;border-radius:50%;background:#1989fa';
+      const span = document.createElement('span');
+      span.textContent = text;
+      row.appendChild(dot);
+      row.appendChild(span);
+      flow.appendChild(row);
+    });
     const status = document.createElement('div');
     status.id = 'hr-collector-status';
     status.textContent = '打开酒店详情页后点击下方按钮采集';
@@ -330,7 +350,15 @@
           try { window.__hrCollectStatus = 'need_login'; } catch {}
           return;
         }
-        const payload = { hotelId: hotel.id, hotelName: hotel.name, detailUrl: hotel.url, checkIn, checkOut, roomList: latest, rooms: normalizedRooms.length ? normalizedRooms : null, scrapedAt: new Date().toISOString() };
+        // 读取本店坐标（详情页内嵌 __NEXT_DATA__.props.pageProps.hotelDetailResponse.hotelPositionInfo），
+        // 随采集上报，后端回写 MonitorList.lat/lng，供竞争圈 geo 候选生成使用。
+        let lat = null; let lng = null;
+        try {
+          const p = window.__NEXT_DATA__?.props?.pageProps?.hotelDetailResponse?.hotelPositionInfo;
+          const nlat = Number(p?.lat); const nlng = Number(p?.lng);
+          if (Number.isFinite(nlat) && Number.isFinite(nlng)) { lat = nlat; lng = nlng; }
+        } catch {}
+        const payload = { hotelId: hotel.id, hotelName: hotel.name, detailUrl: hotel.url, checkIn, checkOut, lat, lng, roomList: latest, rooms: normalizedRooms.length ? normalizedRooms : null, scrapedAt: new Date().toISOString() };
         try { window.__hrCtripAuto = window.__hrCtripAuto || {}; window.__hrCtripAuto.lastPayload = payload; } catch {}
         const invoke = window.__TAURI_INTERNALS__?.invoke;
         if (!invoke) throw new Error('本地采集桥接未就绪，请重启桌面软件');
@@ -354,6 +382,11 @@
           if (/需要登录|登录/.test(msg)) {
             status.textContent = '价格需登录才能读取：请在右上角登录携程后，再点本按钮采集';
             setResult(false, '需登录携程 · 登录后点采集');
+          } else if (/加入我的酒店|未监控|HOTEL_NOT_MONITORED|先将当前携程酒店/.test(msg)) {
+            // 关键体验修复：采集的店还没加入“我的酒店”，云端按 HOTEL_NOT_MONITORED 拒收。
+            // 不再显示含糊的“云端未接收”，而是明确告诉用户去哪加、怎么加。
+            status.textContent = '这家酒店还没加入「我的酒店」。请先在 HotelRadar →「我的酒店」或「本地携程采集」页添加本店后，再回来点采集。';
+            setResult(false, '请先添加本店 · 再加入后采集');
           } else {
             status.textContent = `云端未接收：${msg}`;
             setResult(false, '采集失败 · 点击重试');
@@ -386,7 +419,7 @@
     // 携程常有统计/CDN 资源长时间挂起，未登录页面 readyState 可能永远停在 loading；
     // 若因此禁用按钮，自动采集将永远无法触发（只能空等超时）。
     // 采集按钮始终可点；页面未就绪时点击会在采集流程内给出“需登录/未读到房价”的明确提示。
-    panel.append(title, status, track, button);
+    panel.append(title, flow, status, track, button);
     document.body.appendChild(panel);
   }
 

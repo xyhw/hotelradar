@@ -39,7 +39,7 @@ describe('hotel add copy', () => {
   it('uses add-my-hotel copy across user-facing pages', () => {
     assert.ok(sources.home.includes('添加你的酒店，开启价格监控'));
     assert.ok(sources.home.includes('添加我的酒店'));
-    assert.ok(sources.home.includes('添加其他酒店'));
+    assert.ok(sources.home.includes('添加酒店'));
     assert.ok(sources.search.includes('添加为我的酒店'));
     assert.ok(sources.search.includes('酒店添加成功，接下来可以设置竞争圈。'));
   });

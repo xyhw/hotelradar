@@ -41,7 +41,7 @@ const dryRun = args['dry-run'] === true;
 
 function listUsernames(pattern, exact) {
   const where = exact
-    ? `username = '${sqlQuote(exact)}'`
+    ? `username = '${sqlQuote(pattern)}'`
     : `username LIKE '${sqlQuote(pattern)}'`;
   const sql = `SELECT username FROM users WHERE ${where} ORDER BY username;\n`;
   const res = runRemotePsql(sql, { host });
