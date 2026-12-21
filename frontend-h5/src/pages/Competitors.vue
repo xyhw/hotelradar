@@ -5,7 +5,8 @@
         <div>
           <div class="title">竞争圈酒店管理</div>
           <div class="sub-text">
-            {{ crossBrandEnabled ? '候选覆盖锦江与华住，可跨品牌对比。' : '当前套餐候选仅限本集团酒店，升级专业版可跨集团圈选。' }}手动刷新后锦江、华住各最多展示 10 家；实际可加入竞争圈的数量仍受当前套餐限制。
+            <template v-if="isCtrip">携程门店的竞争圈候选来自你已添加的其它携程门店（同源对标）；先在「本地携程采集」添加更多携程酒店，即可在此勾选。</template>
+            <template v-else>{{ crossBrandEnabled ? '候选覆盖锦江与华住，可跨品牌对比。' : '当前套餐候选仅限本集团酒店，升级专业版可跨集团圈选。' }}手动刷新后锦江、华住各最多展示 10 家；实际可加入竞争圈的数量仍受当前套餐限制。</template>
           </div>
         </div>
       </div>
@@ -64,6 +65,9 @@
 
         <div class="popup-body">
         <van-empty v-if="candidateLoading && candidates.length===0" description="正在加载候选酒店" />
+        <van-empty v-else-if="isCtrip && candidates.length===0" description="还没有其它携程门店可对标。请先在「本地携程采集」添加至少 1 家其它携程酒店">
+          <van-button size="small" type="primary" plain to="/ctrip-local">去添加携程酒店</van-button>
+        </van-empty>
         <van-empty v-else-if="candidates.length===0 && !hasGeo" description="待首次采集完成后可圈选竞争酒店" />
         <van-empty v-else-if="candidates.length===0" description="暂无候选酒店" />
         <van-empty v-else-if="filteredCandidates.length===0" description="该品牌暂无候选酒店" />
@@ -142,15 +146,18 @@ const filteredCandidates = computed(() => {
 })
 const selectedIds = ref<string[]>([])
 const candidateLoading = ref(false)
-const candidateSource = ref<'cache' | 'live' | 'empty' | ''>('')
+const candidateSource = ref<string>('')
 // ②-6：本店是否已有坐标（携程店待首次采集回写 lat/lng）；旧后端无该字段时默认 true 保持原空态文案
 const hasGeo = ref(true)
+// 携程门店：竞争圈候选=自有其它携程门店（同源对标）
+const isCtrip = computed(() => String(currentProviderId.value || '').toLowerCase() === 'ctrip')
 let editorRequestSeq = 0
 
 const candidateSourceText = computed(() => {
   if (candidateLoading.value) return '正在加载候选...'
   if (candidateSource.value === 'live') return '当前为最新候选'
   if (candidateSource.value === 'cache') return '当前为已缓存候选'
+  if (candidateSource.value === 'own-ctrip') return '候选为你已添加的其它携程门店'
   if (candidateSource.value === 'empty' && !hasGeo.value) return '待首次采集完成后可圈选'
   if (candidateSource.value === 'empty') return '当前暂无已缓存候选'
   return '候选酒店'

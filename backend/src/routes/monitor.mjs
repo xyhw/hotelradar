@@ -386,6 +386,25 @@ router.get('/detail/:hotelId', authenticate, async (req, res, next) => {
 
     const roomTrends = Array.from(roomTrendsMap.entries()).map(([name, points]) => ({ name, points }));
 
+    // 携程店同源竞争圈：候选是“用户自己的其它携程门店”，其价格用各自最新采集记录回填，
+    // 这样竞争圈能看到每个对标携程店的真实价（不再依赖竞对快照 nearby）。
+    if (String(monitorItem.providerId || '').toLowerCase() === 'ctrip'
+      && Array.isArray(monitorItem.competitorHotels) && monitorItem.competitorHotels.length) {
+      const compIds = monitorItem.competitorHotels.map((c) => c.hotelId).filter(Boolean);
+      if (compIds.length) {
+        const compRecs = await ScrapeRecord.aggregate([
+          { $match: { userId: req.user._id, hotelId: { $in: compIds } } },
+          { $sort: { servedAt: -1, scrapedAt: -1 } },
+          { $group: { _id: '$hotelId', minPrice: { $first: '$minPrice' } } },
+        ]);
+        const priceMap = new Map(compRecs.map((r) => [String(r._id), r.minPrice]));
+        monitorItem.competitorHotels = monitorItem.competitorHotels.map((c) => ({
+          ...c,
+          minPrice: priceMap.get(String(c.hotelId)) ?? c.minPrice ?? null,
+        }));
+      }
+    }
+
     const nearby = buildNearbyDisplayRows(selected, monitorItem, hotelId, selected?.scrapedAt || null, 3);
 
     let latestRooms = selected?.rooms || [];

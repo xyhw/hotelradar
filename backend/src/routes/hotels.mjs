@@ -2,6 +2,7 @@
 import { Router } from 'express';
 import { authenticate } from '../middleware/auth.mjs';
 import MonitorList from '../models/MonitorList.mjs';
+import ScrapeRecord from '../models/ScrapeRecord.mjs';
 import { searchHotels, searchNearby } from '../services/hotelSearch.mjs';
 import { triggerScrape } from '../services/scrapeService.mjs';
 import { opLog } from '../middleware/logger.mjs';
@@ -162,7 +163,52 @@ router.get('/monitor/:hotelId/competitors', authenticate, async (req, res, next)
       shouldPersist = true;
     }
 
-    if (shouldRefreshCompetitorCandidates(item, forceRefresh)) {
+    const ownProviderId = String(item.providerId || '').trim().toLowerCase();
+    if (ownProviderId === 'ctrip') {
+      // 方案 A（同源）：携程门店的竞争圈候选 = 该用户其它携程门店（携程对标携程）。
+      // 这些店本身也在被主采，直接用它们各自最新的 ScrapeRecord 作为对标价，无需额外抓取。
+      const ctripSiblings = await MonitorList.find(
+        { userId: req.user._id, providerId: 'ctrip', hotelId: { $ne: item.hotelId }, isActive: true },
+        { hotelId: 1, providerId: 1, providerHotelId: 1, name: 1, brand: 1, city: 1, cityCode: 1, address: 1, detailUrl: 1, lat: 1, lng: 1 }
+      ).lean();
+      if (ctripSiblings.length) {
+        const siblingIds = ctripSiblings.map((h) => h.hotelId);
+        const latestRecords = await ScrapeRecord.aggregate([
+          { $match: { userId: req.user._id, hotelId: { $in: siblingIds } } },
+          { $sort: { servedAt: -1, scrapedAt: -1 } },
+          { $group: { _id: '$hotelId', minPrice: { $first: '$minPrice' }, scrapedAt: { $first: '$scrapedAt' } } },
+        ]);
+        const priceMap = new Map(latestRecords.map((r) => [String(r._id), r]));
+        nearbyCandidates = normalizeNearbyCandidateRows(
+          ctripSiblings.map((h) => {
+            const rec = priceMap.get(String(h.hotelId));
+            return {
+              hotelId: h.hotelId,
+              providerId: 'ctrip',
+              providerHotelId: h.providerHotelId,
+              name: h.name,
+              brand: h.brand,
+              city: h.city,
+              cityCode: h.cityCode,
+              address: h.address,
+              detailUrl: h.detailUrl,
+              lat: h.lat,
+              lng: h.lng,
+              minPrice: rec && Number(rec.minPrice) > 0 ? rec.minPrice : null,
+            };
+          }),
+          item.hotelId
+        );
+        item.nearbyCandidates = nearbyCandidates;
+        nearbySource = 'own-ctrip';
+        shouldPersist = true;
+      } else {
+        nearbyCandidates = [];
+        nearbySource = 'empty-own-ctrip';
+        item.nearbyCandidates = [];
+        shouldPersist = true;
+      }
+    } else if (shouldRefreshCompetitorCandidates(item, forceRefresh)) {
       let nearbyRows = null;
       try {
         // 跨品牌：本店品牌走参考店检索，其他品牌（如华住）走 geo/POI 检索，候选可跨集团。

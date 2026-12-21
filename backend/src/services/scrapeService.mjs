@@ -1826,6 +1826,13 @@ export async function spawnCompetitorJob(job, user, hotel, savedRecord) {
   const competitorHotels = Array.isArray(monitorConfig?.competitorHotels) ? monitorConfig.competitorHotels : [];
   const competitorHotelIds = competitorHotels.map(c => c.hotelId).filter(Boolean);
 
+  // 携程门店同源竞争圈：竞对也是携程店，但它们本身已被主采（各自是主店），
+  // 云端也已下线携程队列消费，这里不再派生携程竞对采集任务，避免空转/堆积。
+  // 竞对价直接取各店最新 ScrapeRecord（见 hotels.mjs GET competitors 与 monitor detail 回填）。
+  if (normalizeProviderContext(hotel).providerId === 'ctrip') {
+    return false;
+  }
+
   // v2.0：取消 snapshot.nearby 自带价的短路——华住系 nearby 快照只用于回填 nearby 实时价，
   // 竞对房型明细仍必须独立采集并落库（下钻页/走势依赖它）。
   if (competitorHotelIds.length) {

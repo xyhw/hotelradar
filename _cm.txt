@@ -1,0 +1,9 @@
+feat(competitor): ctrip stores use own ctrip hotels as competitor circle (same-source)
+
+- 携程门店竞争圈候选改为「该用户其它携程门店」（同源对标），不再跨到锦江/华住：
+  hotels.mjs GET /monitor/:id/competitors 对 ctrip 走自有携程门店分支，并用各店最新
+  ScrapeRecord 回填 minPrice（own-ctrip 来源）
+- monitor 详情页对携程竞争圈候选用各自最新采集记录回填价格，避免竞对区无价
+- 携程门店不再派生云端竞对采集任务（spawnCompetitorJob 直接返回），避免空转堆积
+- 前端竞争圈页：携程店显示同源说明、空态引导去添加更多携程酒店；候选来源提示 own-ctrip
+- 新增 ctripCompetitorSameSource 回归测试

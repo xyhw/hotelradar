@@ -44,7 +44,8 @@ export function validateCompetitorChange({ entitlements, item, incomingRows, now
   }
 
   // 门 3:跨品牌(免费档拦新增;存量已选的跨品牌店 grandfather 保用)
-  // ②-e：ctrip 本店豁免——携程酒店的可选竞对本来就只能是锦江/华住（候选集零携程增量），不属套餐升级拦截场景。
+  // ②-e：ctrip 本店豁免——携程门店的竞争圈候选为“用户自有其它携程门店”（同源对标），
+  // 与 expectProviderId 相同，本不触发跨品牌门；此处保留豁免以防历史/边界数据混入。
   const existingIds = new Set(
     (Array.isArray(item?.competitorHotels) ? item.competitorHotels : []).map((row) => String(row?.hotelId || '')),
   );
