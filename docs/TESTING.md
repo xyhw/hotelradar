@@ -48,3 +48,19 @@ npm test
 ## CI
 
 见仓库根 `.github/workflows/ci.yml`：并行跑 backend / frontend-h5 / admin / desktop 的测试与构建。backend 在 CI 中用 `mongo:7` service 容器（`MONGO_TEST_URI`），无需下载内存 MongoDB 二进制。
+
+## 云端远程测试 / 部署 / 清理（ops/scripts）
+
+面向已部署环境（默认 `http://113.44.133.77:3000`）的脚本。原则：所有需要在服务器
+执行的内容都由 Node 生成「无 BOM 文本」再经 `ssh` stdin 交给远端 `bash`/`psql`，
+命令行不拼接业务文本，规避 PowerShell 引号、`$()`、CRLF/BOM 破坏（详见 `ops/scripts/lib/remote.mjs`）。
+
+- 功能/旅程测试：`node ops/scripts/func-test-remote.mjs`、`node ops/scripts/user-journey-remote.mjs`；
+  加 `--cleanup` 会在结束时立即删除本脚本创建的测试用户及其业务数据。
+- 用户清理：`node ops/scripts/test-cleanup.mjs --username <name>`（或 `--like 'ftest_%'` 批量、`--dry-run` 只列不删）。
+  PG 主键是 `_id`（历史脚本误用 `select id` 会报错，已修复）。
+- 只读部署：`node ops/scripts/deploy.mjs`（`--dry-run` 只校验目标 SHA）。云端只做
+  `git fetch + reset --hard origin/<branch>`，禁止在服务器上提交；部署前会把当前镜像打成
+  `pre-<sha>-<ts>` 回滚标签。
+- 调度测试提速：设置 `SCHEDULER_CHECK_CRON='*/1 * * * *'` 可缩短调度检查周期；
+  停采窗口判定支持注入小时（`checkScrapeWindowAsync(entitlements, hour)`），不依赖真实时间。
