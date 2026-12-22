@@ -832,27 +832,50 @@ fn ctrip_report_state(
             .get("loggedIn")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        // 只有页面明确给出可判定的登录态（loginKnown=true）时才更新状态机；
+        // 详情页/加载中读不到登录态时，绝不能把“未知”当成“未登录”，否则会误报失效。
+        let login_known = state
+            .get("loginKnown")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let on_detail_or_home = state
             .get("onCtrip")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let prev = st.last_logged_in.lock().ok().map(|v| *v).unwrap_or(None);
-        // 仅在携程页面（能判断登录态）时更新状态
-        if on_detail_or_home {
-            if let Ok(mut p) = st.last_logged_in.lock() {
-                *p = Some(logged_in);
-            }
-            // 落盘（供后续读取/排障）
-            persist_ctrip_login_state(&app, logged_in);
-            // 由“已登录”转为“未登录” → 提醒一次
-            if prev == Some(true) && !logged_in {
+        // 登录态提示只认“真实采集结果”：页面文本/SSR 的 isLogin 在详情页并不可靠（常缺失），
+        // 用它判失效会误报。改为“采集结论=need_login（登录墙）”时才提示重新登录，且同一段失效只提示一次。
+        let collect_status = state
+            .get("collectStatus")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if on_detail_or_home && collect_status == "need_login" {
+            if prev != Some(false) {
+                if let Ok(mut p) = st.last_logged_in.lock() {
+                    *p = Some(false);
+                }
+                persist_ctrip_login_state(&app, false);
                 let _ = app.emit_to(
                     "main",
                     "hotelradar-ctrip-login-expired",
                     serde_json::json!({ "message": "携程登录已失效，请重新登录携程后再采集" }),
                 );
-                logging::warn("[ctrip] 登录态由已登录转为未登录，已提醒用户重新登录");
+                logging::warn("[ctrip] 采集提示需要登录墙(need_login)，已提醒用户重新登录");
             }
+        } else if on_detail_or_home && collect_status == "done_ok" {
+            // 采集成功 → 说明登录态有效，复位为已登录
+            if let Ok(mut p) = st.last_logged_in.lock() {
+                *p = Some(true);
+            }
+            persist_ctrip_login_state(&app, true);
+        } else if on_detail_or_home && collect_status == "collecting" {
+            // 采集进行中：不动状态
+        } else if on_detail_or_home && login_known {
+            // 无采集结论时，仅用“能确定”的页面判定更新状态（不触发提示）
+            if let Ok(mut p) = st.last_logged_in.lock() {
+                *p = Some(logged_in);
+            }
+            persist_ctrip_login_state(&app, logged_in);
         }
     }
     Ok(())
