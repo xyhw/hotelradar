@@ -38,6 +38,9 @@ struct CollectorState {
     last_logged_in: Mutex<Option<bool>>,
     // 不弹主窗口、不打扰用户可见的携程窗口。
     auto_collect: Mutex<bool>,
+    // ctrip-browser 窗口当前绑定的是哪个 userId 的 profile（None=还没有窗口/未知）。
+    // 用于防止“切账号后复用上一个账号的携程窗口/profile”导致登录态串号。
+    ctrip_window_user: Mutex<Option<String>>,
 }
 
 // 本地轻量数据库（SQLite）路径
@@ -183,6 +186,17 @@ fn save_upload_settings(
     std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
     let mut normalized = settings.clone();
     normalized.user_id = Some(user_id.clone());
+    // 账号切换/变更：销毁旧的携程窗口，避免下次打开复用上一个账号的 profile（登录态串号）。
+    let prev_user = read_upload_settings(&app)
+        .and_then(|s| s.user_id)
+        .and_then(|u| sanitize_user_id(&u));
+    if prev_user.as_deref() != Some(user_id.as_str()) {
+        logging::info(&format!(
+            "[ctrip] 账号变化 {:?} -> {}，销毁旧携程窗口",
+            prev_user, user_id
+        ));
+        destroy_ctrip_window(&app);
+    }
     // 云端登录 token 属敏感凭证，落盘前加密
     normalized.token = crypto::encrypt_text(&settings.token)?;
     // 首次把旧版全局携程目录交给当前用户，避免历史登录态丢失
@@ -284,6 +298,51 @@ fn ctrip_profile_dir(app: &tauri::AppHandle, user_id: &str) -> Result<std::path:
     Ok(dir)
 }
 
+// 销毁携程窗口并清空其 userId 绑定（切账号 / profile 变更时用）。
+fn destroy_ctrip_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("ctrip-browser") {
+        let _ = win.close();
+    }
+    if let Some(st) = app.try_state::<CollectorState>() {
+        if let Ok(mut u) = st.ctrip_window_user.lock() {
+            *u = None;
+        }
+    }
+}
+
+// 确保“当前携程窗口”属于指定 userId 的 profile；若窗口绑定的是别的账号（切号）或
+// 绑定未知但磁盘 profile 目录是别的账号的，则销毁旧窗口，返回 true 表示已销毁、需要重建。
+fn ensure_ctrip_window_owner(app: &tauri::AppHandle, user_id: &str) -> bool {
+    let win_exists = app.get_webview_window("ctrip-browser").is_some();
+    if !win_exists {
+        if let Some(st) = app.try_state::<CollectorState>() {
+            if let Ok(mut u) = st.ctrip_window_user.lock() {
+                *u = None;
+            }
+        }
+        return false;
+    }
+    let bound = app
+        .try_state::<CollectorState>()
+        .and_then(|s| s.ctrip_window_user.lock().ok().map(|v| v.clone()))
+        .unwrap_or(None);
+    let mismatch = match bound {
+        Some(ref b) => b != user_id,
+        // 绑定未知（例如老版本/热重启）：无条件重建，保证一定用当前账号的正确 profile
+        None => true,
+    };
+    if mismatch {
+        logging::warn(&format!(
+            "[ctrip] 携程窗口绑定的账号({:?})与当前账号({})不一致，销毁重建以使用正确的 profile",
+            bound, user_id
+        ));
+        destroy_ctrip_window(app);
+        true
+    } else {
+        false
+    }
+}
+
 // 一次性迁移的实际逻辑（与 Tauri 解耦，便于测试）：
 // 把旧版全局目录归给指定用户，让既有携程登录态不因改成按用户隔离而丢失。
 fn migrate_profile_dir(legacy: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
@@ -373,6 +432,14 @@ struct CollectionPayload {
 
 #[tauri::command]
 async fn open_ctrip_browser(app: tauri::AppHandle) -> Result<(), String> {
+    // 先取当前账号；若已有窗口但属于别的账号/绑定未知，则销毁，强制用当前账号 profile 重建。
+    let cur_uid = read_upload_settings(&app)
+        .and_then(|s| s.user_id)
+        .and_then(|u| sanitize_user_id(&u));
+    if let Some(uid) = cur_uid.as_deref() {
+        // 若窗口不存在则无需处理；存在则校验归属（不符会销毁）
+        let _ = ensure_ctrip_window_owner(&app, uid);
+    }
     if let Some(window) = app.get_webview_window("ctrip-browser") {
         let _ = window.show();
         let _ = window.set_focus();
@@ -1375,6 +1442,10 @@ fn ensure_ctrip_window_on(
 ) -> Result<tauri::WebviewWindow, String> {
     let target: tauri::Url = detail_url.parse().map_err(|_| "酒店地址无效")?;
     let desired_path = target.path().to_string();
+    // 校验窗口归属：切换账号后若旧窗口属于别的账号，先销毁，确保用当前账号 profile 重建。
+    if let Some(uid) = read_upload_settings(app).and_then(|s| s.user_id).and_then(|u| sanitize_user_id(&u)) {
+        let _ = ensure_ctrip_window_owner(app, &uid);
+    }
     let win = if let Some(win) = app.get_webview_window("ctrip-browser") {
         win
     } else {
@@ -1740,6 +1811,12 @@ fn open_ctrip_window_impl(
                 tauri::webview::NewWindowResponse::Deny
             })
             .build()?;
+    // 记录本窗口绑定的账号，供后续切号/复用校验
+    if let Some(st) = app.try_state::<CollectorState>() {
+        if let Ok(mut u) = st.ctrip_window_user.lock() {
+            *u = Some(user_id.clone());
+        }
+    }
     if visible {
         let _ = _window.set_focus();
     }
@@ -1759,6 +1836,7 @@ pub fn run() {
             ctrip_state: Mutex::new(None),
             auto_collect: Mutex::new(false),
             last_logged_in: Mutex::new(None),
+            ctrip_window_user: Mutex::new(None),
         })
         .setup(|app| {
             // 日志尽早初始化，保证 panic hook 在后续所有逻辑之前就位
