@@ -13,7 +13,9 @@ if [ -n "${CLI_ARGS:-}" ] && [ "${RAW:-0}" = "1" ]; then
 fi
 P=0; F=0; T=0; FAILED=""
 for f in $FILES; do
-  out=$(timeout "${FILE_TIMEOUT:-120}" node --test "$f" 2>&1); rc=$?
+  # 每个文件已经是独立 node 进程；关闭 test runner 的子进程 IPC 隔离，
+  # 规避 Node 22.24 在并发日志下偶发 "Unable to deserialize cloned data" 的框架缺陷。
+  out=$(timeout "${FILE_TIMEOUT:-120}" node --test --experimental-test-isolation=none "$f" 2>&1); rc=$?
   p=$(printf "%s\n" "$out" | grep -E "^# pass " | tail -1 | awk '{print $3}')
   fl=$(printf "%s\n" "$out" | grep -E "^# fail " | tail -1 | awk '{print $3}')
   if [ $rc -eq 124 ]; then
@@ -29,4 +31,8 @@ for f in $FILES; do
   fi
 done
 echo "[sync] 汇总: ok=$P fail=$F timeout=$T"
-[ -n "$FAILED" ] && printf "[sync] 失败:%s\n" "$FAILED"
+if [ -n "$FAILED" ]; then
+  printf "[sync] 失败:%s\n" "$FAILED"
+  exit 1
+fi
+exit 0

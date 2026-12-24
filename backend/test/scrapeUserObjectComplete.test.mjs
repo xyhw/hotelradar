@@ -17,19 +17,15 @@ import { readFileSync } from 'node:fs';
 
 const src = readFileSync(new URL('../src/services/scrapeService.mjs', import.meta.url), 'utf8');
 
-// getUserEntitlements 需读 SystemConfig（套餐定义），故本套件连真实 DB（只读，不写）
-import dotenv from 'dotenv';
-import mongoose from 'mongoose';
-dotenv.config();
+// getUserEntitlements 需读 SystemConfig（套餐定义），故本套件连真实测试 DB
+import { connectTestDb, disconnectTestDb, resetTables } from '../test-support/db.mjs';
 before(async () => {
-  if (mongoose.connection.readyState === 0) {
-    await mongoose.connect(
-      process.env.MONGODB_URI || process.env.MONGO_TEST_URI || 'mongodb://127.0.0.1:27018/hotelradar_test'
-    );
-  }
+  await connectTestDb();
+  await resetTables(['system_configs']);
 });
 after(async () => {
-  await mongoose.disconnect();
+  await resetTables(['system_configs']);
+  await disconnectTestDb();
 });
 
 describe('采集链路 user 对象完整性', () => {

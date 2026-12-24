@@ -8,6 +8,7 @@ let pool = null;
 // 缓存每张表里类型为 jsonb 的列名。首次使用时从 PG 元数据读取，
 // 避免在代码里硬编码列名导致遗漏（曾因漏掉某列报 invalid input syntax for type json）。
 const jsonbColumnsCache = new Map();
+const tableColumnsCache = new Map();
 
 export async function getJsonbColumns(table) {
   if (jsonbColumnsCache.has(table)) return jsonbColumnsCache.get(table);
@@ -18,6 +19,19 @@ export async function getJsonbColumns(table) {
   );
   const set = new Set(res.rows.map((r) => r.column_name));
   jsonbColumnsCache.set(table, set);
+  return set;
+}
+
+/** 返回表的真实列名集合（缓存）；用于对齐 Mongoose 严格模式，忽略表里不存在的字段 */
+export async function getTableColumns(table) {
+  if (tableColumnsCache.has(table)) return tableColumnsCache.get(table);
+  const res = await query(
+    `SELECT column_name FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = $1`,
+    [table],
+  );
+  const set = new Set(res.rows.map((r) => r.column_name));
+  tableColumnsCache.set(table, set);
   return set;
 }
 

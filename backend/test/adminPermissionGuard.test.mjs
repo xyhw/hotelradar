@@ -1,22 +1,19 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import mongoose from 'mongoose';
 
 import { requirePermission, invalidatePermissionCache } from '../src/middleware/auth.mjs';
-
-const MONGODB_TEST_URI = process.env.MONGODB_TEST_URI
-  || process.env.MONGO_TEST_URI_ROBOT_GROUPS
-  || 'mongodb://127.0.0.1:27018/hotelradar_test_admin_perm';
+import { connectTestDb, disconnectTestDb, resetTables } from '../test-support/db.mjs';
 
 describe('Admin 细粒度权限拦截与缓存失效测试', () => {
   before(async () => {
-    await mongoose.connect(MONGODB_TEST_URI);
-    await mongoose.connection.dropDatabase().catch(() => {});
+    await connectTestDb();
+    await resetTables(['system_configs']);
+    invalidatePermissionCache();
   });
 
   after(async () => {
-    await mongoose.connection.dropDatabase().catch(() => {});
-    await mongoose.disconnect().catch(() => {});
+    await resetTables(['system_configs']);
+    await disconnectTestDb();
   });
 
   it('requirePermission: super_admin 拥有 * 权限,全部放通', async () => {

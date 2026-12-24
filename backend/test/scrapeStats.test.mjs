@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import ScrapeJob from '../src/models/ScrapeJob.mjs';
+import { rawMongooseModel } from '../test-support/db.mjs';
 import { normalizeProviderContext } from '../src/services/providerCatalog.mjs';
 import {
   calculateScrapeLatencyStats,
@@ -108,7 +109,7 @@ describe('scrape provider metadata', () => {
   });
 
   it('stores pure scrape duration in the ScrapeJob model contract', () => {
-    const job = new ScrapeJob({
+    const job = new (rawMongooseModel('ScrapeJob'))({
       userId: '507f1f77bcf86cd799439011',
       hotelId: 'ctrip:1001',
       source: 'manual',

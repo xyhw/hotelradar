@@ -9,9 +9,8 @@ import { createDaemon } from '../src/aibot/daemon.mjs';
 import { AibotConnectionPool, createFakeWsClientForTest } from '../src/aibot/connectionPool.mjs';
 import AibotBinding from '../src/models/AibotBinding.mjs';
 import AibotBot from '../src/models/AibotBot.mjs';
-
-// 专属测试库:避免与共享库 hotelradar_test(其他文件会 dropDatabase)互相踩踏
-const MONGODB_TEST_URI = process.env.MONGO_TEST_URI_AIBOT || 'mongodb://127.0.0.1:27018/hotelradar_test_aibot_daemon';
+import User from '../src/models/User.mjs';
+import { connectTestDb, disconnectTestDb, resetTables } from '../test-support/db.mjs';
 
 function makeFakeClientFactory() {
   const clients = [];
@@ -67,10 +66,15 @@ describe('aibot daemon 接线契约', () => {
   let userId;
 
   beforeEach(async () => {
-    await mongoose.connect(MONGODB_TEST_URI);
-    await AibotBinding.deleteMany({});
-    await AibotBot.deleteMany({});
-    userId = new mongoose.Types.ObjectId();
+    await connectTestDb();
+    await resetTables(['users', 'aibot_bindings', 'aibot_bots', 'scrape_records', 'monitor_lists']);
+    userId = new mongoose.Types.ObjectId().toString();
+    await User.create({
+      _id: userId,
+      username: `daemon-user-${Date.now()}`,
+      nickname: '守护进程测试用户',
+      passwordHash: 'x',
+    });
     fx = makeFakeClientFactory();
     pool = new AibotConnectionPool({ clientFactory: fx.factory });
     daemon = createDaemon({ pool });
@@ -79,9 +83,8 @@ describe('aibot daemon 接线契约', () => {
 
   afterEach(async () => {
     await daemon?.stop();
-    await AibotBinding.deleteMany({});
-    await AibotBot.deleteMany({});
-    await mongoose.disconnect();
+    await resetTables(['users', 'aibot_bindings', 'aibot_bots', 'scrape_records', 'monitor_lists']);
+    await disconnectTestDb();
   });
 
   async function createBot(botId, over = {}) {
@@ -252,7 +255,7 @@ describe('aibot daemon 接线契约', () => {
   it('口令归属校验:别人的机器人用该口令绑定被拒绝(防串台)', async () => {
     const { hashBindingCode } = await import('../src/aibot/bindingCode.mjs');
     // 口令的绑定挂在账号 A 的机器人 bot-ownera 上;但群里 @ 的是账号 B 的机器人
-    const userA = new mongoose.Types.ObjectId();
+    const userA = new mongoose.Types.ObjectId().toString();
     const botA = await createBot('bot-ownera', { userId: userA });
     await AibotBinding.create({
       userId: userA,
@@ -284,8 +287,8 @@ describe('aibot daemon 接线契约', () => {
   it('共享机器人:别的账号的口令在自己机器人上也能激活(多账号共用一台)', async () => {
     const { hashBindingCode } = await import('../src/aibot/bindingCode.mjs');
     // 场景:超管建了一台 shared 机器人;账号 A 的口令绑定 botRef 指向这台 shared 机器人
-    const adminId = new mongoose.Types.ObjectId();
-    const userA = new mongoose.Types.ObjectId();
+    const adminId = new mongoose.Types.ObjectId().toString();
+    const userA = new mongoose.Types.ObjectId().toString();
     const sharedBot = await createBot('bot-shared', { userId: adminId, shared: true });
     await AibotBinding.create({
       userId: userA,

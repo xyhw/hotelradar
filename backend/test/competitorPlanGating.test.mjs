@@ -3,18 +3,18 @@
 // 真测试库隔离约定同 aibotRoutes：专属库名，绝不连生产库。
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import mongoose from 'mongoose';
 import express from 'express';
 import http from 'node:http';
 import jwt from 'jsonwebtoken';
-
-const MONGODB_TEST_URI = process.env.MONGO_TEST_URI_COMPGATE || 'mongodb://127.0.0.1:27018/hotelradar_test_compgate';
 
 import hotelsRoutes from '../src/routes/hotels.mjs';
 import User from '../src/models/User.mjs';
 import MonitorList from '../src/models/MonitorList.mjs';
 import { DEFAULT_PLAN_DEFINITIONS } from '../src/services/entitlements.mjs';
 import { normalizeCompetitorRows } from '../src/services/nearbyContext.mjs';
+import { connectTestDb, disconnectTestDb, resetTables } from '../test-support/db.mjs';
+
+const TABLES = ['users', 'monitor_lists', 'system_configs'];
 
 let server;
 let baseUrl;
@@ -87,8 +87,8 @@ describe('B2.2 竞争圈套餐门控 · entitlements 字段', () => {
 
 describe('B2.2 竞争圈套餐门控 · PUT 行为（真测试库）', () => {
   before(async () => {
-    await mongoose.connect(MONGODB_TEST_URI);
-    await mongoose.connection.db.dropDatabase();
+    await connectTestDb();
+    await resetTables(TABLES);
     const app = express();
     app.use(express.json());
     app.use('/api/hotels', hotelsRoutes);
@@ -97,9 +97,9 @@ describe('B2.2 竞争圈套餐门控 · PUT 行为（真测试库）', () => {
   });
 
   after(async () => {
-    server?.close();
-    await mongoose.connection.db?.dropDatabase?.();
-    await mongoose.disconnect();
+    if (server) await new Promise((resolve) => server.close(resolve));
+    await resetTables(TABLES);
+    await disconnectTestDb();
   });
 
   it('免费档：首次改圈成功并写入 7 天冷却；冷却期内再改 429', async () => {

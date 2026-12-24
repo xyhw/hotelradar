@@ -7,22 +7,18 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 
-import mongoose from 'mongoose';
-
-// 专属测试库，避免与并发测试文件互相踩踏（对齐 adminFeishu 范式）
-const MONGODB_TEST_URI = process.env.MONGO_TEST_URI_GEO_CACHE
-  || 'mongodb://127.0.0.1:27018/hotelradar_test_geo_cache';
+import GeoHotelCache from '../src/models/GeoHotelCache.mjs';
+import { connectTestDb, disconnectTestDb, resetTables, ensureUniqueIndexes } from '../test-support/db.mjs';
 
 describe('GeoHotelCache 查询即积累', () => {
   before(async () => {
-    await mongoose.connect(MONGODB_TEST_URI);
-    // 确保空间索引就位后再开测（$nearSphere 缺索引直接报错；模块加载时的 syncIndexes 是异步的）
-    const { default: GeoHotelCache } = await import('../src/models/GeoHotelCache.mjs');
-    await GeoHotelCache.syncIndexes();
+    await connectTestDb();
+    await resetTables(['geo_hotel_caches']);
+    await ensureUniqueIndexes(['GeoHotelCache']);
   });
   after(async () => {
-    await mongoose.connection.dropDatabase().catch(() => {});
-    await mongoose.disconnect().catch(() => {});
+    await resetTables(['geo_hotel_caches']);
+    await disconnectTestDb();
   });
 
   it('upsert 后按 providerHotelId 去重保留最新坐标', async () => {
@@ -34,7 +30,6 @@ describe('GeoHotelCache 查询即积累', () => {
       { providerId: 'huazhu', providerHotelId: '9000001', name: '汉庭A店', brand: '汉庭', city: '郑州', lat: 34.80001, lng: 113.50001 },
       { providerId: 'huazhu', providerHotelId: '9000002', name: '全季B店', brand: '全季', city: '郑州', lat: 34.81, lng: 113.52 },
     ]);
-    const GeoHotelCache = mongoose.model('GeoHotelCache');
     assert.equal(await GeoHotelCache.countDocuments({ providerId: 'huazhu' }), 2);
     const row = await GeoHotelCache.findOne({ providerHotelId: '9000001' }).lean();
     assert.equal(row.lat, 34.80001, '重复 upsert 保留最新坐标');
@@ -42,7 +37,6 @@ describe('GeoHotelCache 查询即积累', () => {
 
   it('findGeoRowsNear 按 10km 球面半径过滤并按距离排序', async () => {
     const { upsertGeoHotelRows, findGeoRowsNear } = await import('../src/services/geoCacheStore.mjs');
-    const GeoHotelCache = mongoose.model('GeoHotelCache');
     await GeoHotelCache.deleteMany({}); // 清掉前一用例残留（同库共享）
     await upsertGeoHotelRows([
       { providerId: 'huazhu', providerHotelId: 'n1', name: '近店', city: '郑州', lat: 34.8047, lng: 113.5330 },
@@ -59,7 +53,6 @@ describe('GeoHotelCache 查询即积累', () => {
     const { upsertGeoHotelRows, findGeoRowsNear } = await import('../src/services/geoCacheStore.mjs');
     await upsertGeoHotelRows(null);
     await upsertGeoHotelRows([{ providerId: 'huazhu', providerHotelId: '', name: '无ID', lat: 1, lng: 1 }]);
-    const GeoHotelCache = mongoose.model('GeoHotelCache');
     assert.equal(await GeoHotelCache.countDocuments({ name: '无ID' }), 0, '缺 providerHotelId 的行不入库');
     assert.deepEqual(await findGeoRowsNear(null, null, 10, {}), []);
   });

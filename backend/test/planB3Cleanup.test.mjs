@@ -10,7 +10,6 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import http from 'node:http';
-import mongoose from 'mongoose';
 import jwt from 'jsonwebtoken';
 
 import User from '../src/models/User.mjs';
@@ -20,6 +19,9 @@ import hotelsRoutes from '../src/routes/hotels.mjs';
 import authRoutes from '../src/routes/auth.mjs';
 import creditsRoutes from '../src/routes/credits.mjs';
 import { stripStockFields } from '../src/routes/monitor.mjs';
+import { connectTestDb, disconnectTestDb, resetTables } from '../test-support/db.mjs';
+
+const TABLES = ['users', 'monitor_lists', 'system_configs', 'credit_accounts', 'credit_ledgers'];
 
 // 17 字段清单（B4 前端门控数据源契约：/auth/me 与 /credits/plans 下发）
 const ENTITLEMENT_KEYS = [
@@ -33,7 +35,6 @@ const ENTITLEMENT_KEYS = [
   'reportsAdvancedEnabled',
 ];
 
-const MONGO_URI = 'mongodb://127.0.0.1:27018/hotelradar_test_b3cleanup';
 // 跨平台根目录：本文件位于 <repo>/backend/test，故 backend 根 = ..，仓库根 = backend/..
 const BACKEND_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const ROOT = path.resolve(BACKEND_ROOT, '..');
@@ -91,8 +92,8 @@ async function createUser({ plan = 'free', planExpiry = null } = {}) {
 describe('B3 判定统一与过渡字段清理', () => {
   before(async () => {
     process.env.JWT_SECRET ||= 'dev_secret';
-    await mongoose.connect(MONGO_URI);
-    await mongoose.connection.db.dropDatabase();
+    await connectTestDb();
+    await resetTables(TABLES);
 
     const app = express();
     app.use(express.json());
@@ -108,7 +109,8 @@ describe('B3 判定统一与过渡字段清理', () => {
 
   after(async () => {
     if (server) await new Promise((resolve) => server.close(resolve));
-    await mongoose.disconnect();
+    await resetTables(TABLES);
+    await disconnectTestDb();
   });
 
   // ---- 1) entitlements 三档无 competitorManageEnabled 键 ----

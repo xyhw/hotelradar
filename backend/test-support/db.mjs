@@ -21,6 +21,15 @@ let _pgConn = null;
 
 export { isPg };
 
+export const ALL_TABLES = [
+  'users', 'user_groups', 'hotels', 'monitor_lists', 'scrape_records', 'scrape_jobs',
+  'alert_rules', 'alerts', 'credit_accounts', 'credit_ledgers', 'credit_orders',
+  'credit_recharge_requests', 'orders', 'aibot_bots', 'aibot_identities', 'aibot_bindings',
+  'feishu_apps', 'ctrip_sessions', 'system_configs', 'wechat_configs',
+  'ai_advice_page_caches', 'ai_advice_feedbacks', 'range_advice_caches',
+  'range_advice_logs', 'geo_hotel_caches', 'operation_logs',
+];
+
 export async function connectTestDb() {
   if (isPg) {
     const conn = await import('../src/db/postgres/connection.mjs');
@@ -69,6 +78,10 @@ export async function resetTables(tables = []) {
     return;
   }
   try { if (mongoose.connection.db) await mongoose.connection.dropDatabase(); } catch {}
+}
+
+export async function resetAllTables() {
+  await resetTables(ALL_TABLES);
 }
 
 // 取原始 Mongoose 模型（用于 schema/索引形状断言，驱动无关）。同步版本：

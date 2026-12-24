@@ -4,6 +4,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import CtripSession from '../src/models/CtripSession.mjs';
+import { rawMongooseModel } from '../test-support/db.mjs';
 import {
   isCtripSessionActive,
   recordCtripVerification,
@@ -49,7 +50,7 @@ function makeSessionModel(rows = []) {
 
 describe('P1-e CtripSession 真实校验时间戳', () => {
   it('stores verification fields on the model contract', () => {
-    const row = new CtripSession({ userId: '507f1f77bcf86cd799439011' });
+    const row = new (rawMongooseModel('CtripSession'))({ userId: '507f1f77bcf86cd799439011' });
     assert.equal(row.lastVerifiedAt, null);
     assert.equal(row.lastVerifiedResult, '');
   });

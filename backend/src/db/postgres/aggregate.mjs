@@ -26,10 +26,16 @@ function expr(node, alias) {
   if (typeof node === 'number') return String(node);
   if (typeof node === 'boolean') return node ? 'TRUE' : 'FALSE';
   if (node === null) return 'NULL';
+  if (node instanceof RegExp) return `'${node.source.replace(/'/g, "''")}'`;
   if (Array.isArray(node)) return `(${node.map((n) => expr(n, alias)).join(', ')})`;
 
   const [op, arg] = Object.entries(node)[0] || [];
   const a = (x) => expr(x, alias);
+
+  if (!op || !op.startsWith('$')) {
+    const pairs = Object.entries(node).map(([k, v]) => `'${String(k).replace(/'/g, "''")}', ${a(v)}`);
+    return `jsonb_build_object(${pairs.join(', ')})`;
+  }
 
   switch (op) {
     case '$ifNull': return `COALESCE(${a(arg[0])}, ${a(arg[1])})`;

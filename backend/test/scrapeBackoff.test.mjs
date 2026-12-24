@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import MonitorList from '../src/models/MonitorList.mjs';
+import { rawMongooseModel } from '../test-support/db.mjs';
 import {
   BACKOFF_BASE_MS,
   BACKOFF_MAX_MS,
@@ -54,7 +55,7 @@ describe('scrape failure backoff (P1-d)', () => {
   });
 
   it('stores backoff fields on the MonitorList model contract', () => {
-    const row = new MonitorList({
+    const row = new (rawMongooseModel('MonitorList'))({
       userId: '507f1f77bcf86cd799439011',
       hotelId: 'ctrip:1001',
       scrapeConsecutiveFailures: 2,

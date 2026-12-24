@@ -5,18 +5,16 @@ import mongoose from 'mongoose';
 import express from 'express';
 import http from 'node:http';
 
-// 专属测试库，避免与并发测试文件互相踩踏
-const MONGODB_TEST_URI = process.env.MONGO_TEST_URI_FEISHU_ADMIN
-  || 'mongodb://127.0.0.1:27018/hotelradar_test_feishu_admin';
-
 import adminFeishuRouter from '../src/routes/admin/feishu.mjs';
 import FeishuApp from '../src/models/FeishuApp.mjs';
 import User from '../src/models/User.mjs';
 import { setMockWsClientFactoryForTest } from '../src/feishu/wsManager.mjs';
+import { connectTestDb, disconnectTestDb, resetTables } from '../test-support/db.mjs';
 
 let server;
 let baseUrl;
 let adminUser;
+const TABLES = ['users', 'feishu_apps'];
 
 async function api(method, path, body) {
   const res = await fetch(`${baseUrl}${path}`, {
@@ -31,7 +29,8 @@ async function api(method, path, body) {
 
 describe('Admin 飞书应用凭证管理 API /api/admin/feishu', () => {
   before(async () => {
-    await mongoose.connect(MONGODB_TEST_URI);
+    await connectTestDb();
+    await resetTables(TABLES);
 
     // 长连接打桩：不真正连飞书网关
     setMockWsClientFactoryForTest(() => ({
@@ -62,10 +61,9 @@ describe('Admin 飞书应用凭证管理 API /api/admin/feishu', () => {
   });
 
   after(async () => {
-    await FeishuApp.deleteMany({ appId: { $in: ['cli_fs_admin_1', 'cli_fs_admin_2'] } });
-    await User.deleteMany({ _id: adminUser._id });
     await new Promise((resolve) => server.close(resolve));
-    await mongoose.disconnect();
+    await resetTables(TABLES);
+    await disconnectTestDb();
   });
 
   it('添加应用凭证：成功入库，响应脱敏不吐 appSecret', async () => {
@@ -129,7 +127,7 @@ describe('Admin 飞书应用凭证管理 API /api/admin/feishu', () => {
   });
 
   it('修改不存在的应用返回 404', async () => {
-    const res = await api('PUT', `/api/admin/feishu/apps/${new mongoose.Types.ObjectId()}`, { name: 'x' });
+    const res = await api('PUT', `/api/admin/feishu/apps/${new mongoose.Types.ObjectId().toString()}`, { name: 'x' });
     assert.equal(res.status, 404);
   });
 

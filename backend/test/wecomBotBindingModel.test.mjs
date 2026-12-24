@@ -1,7 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import User from '../src/models/User.mjs';
+import '../src/models/User.mjs';
+import { rawMongooseModel } from '../test-support/db.mjs';
+
+const User = rawMongooseModel('User');
 
 describe('User 全局告警策略字段', () => {
   it('全局默认策略仅支持 private 与 both', () => {

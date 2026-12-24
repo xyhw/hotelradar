@@ -8,7 +8,10 @@ import { readFileSync } from 'node:fs';
 import mongoose from 'mongoose';
 
 import { normalizePhone, isValidPhone } from '../src/util/phone.mjs';
-import User from '../src/models/User.mjs';
+import '../src/models/User.mjs';
+import { rawMongooseModel } from '../test-support/db.mjs';
+
+const User = rawMongooseModel('User');
 
 const authSource = readFileSync(new URL('../src/routes/auth.mjs', import.meta.url), 'utf8');
 

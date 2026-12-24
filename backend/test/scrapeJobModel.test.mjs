@@ -1,7 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import ScrapeJob from '../src/models/ScrapeJob.mjs';
+import '../src/models/ScrapeJob.mjs';
+import { rawMongooseModel } from '../test-support/db.mjs';
+
+const ScrapeJob = rawMongooseModel('ScrapeJob');
 
 describe('ScrapeJob model', () => {
   it('allows future7d as a scrape source', () => {

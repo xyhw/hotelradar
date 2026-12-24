@@ -16,12 +16,10 @@ import ScrapeRecord from '../src/models/ScrapeRecord.mjs';
 import Alert from '../src/models/Alert.mjs';
 import MonitorList from '../src/models/MonitorList.mjs';
 import { handleAibotCommand } from '../src/aibot/commandRouter.mjs';
+import { connectTestDb, disconnectTestDb, resetTables } from '../test-support/db.mjs';
 
-// 专属测试库:与其他文件隔离,避免并发 dropDatabase 互踩
-const MONGODB_TEST_URI = process.env.MONGO_TEST_URI_AIBOT || 'mongodb://127.0.0.1:27018/hotelradar_test_aibot_isolation';
-
-const OWNER = new mongoose.Types.ObjectId();
-const OTHER = new mongoose.Types.ObjectId();
+const OWNER = new mongoose.Types.ObjectId().toString();
+const OTHER = new mongoose.Types.ObjectId().toString();
 const HOTEL = 'WYN-ISO-1';
 
 function groupFrame(chatid, content) {
@@ -44,14 +42,8 @@ describe('数据隔离与取数形态', () => {
   let deps;
 
   beforeEach(async () => {
-    await mongoose.connect(MONGODB_TEST_URI);
-    await Promise.all([
-      AibotBinding.deleteMany({}),
-      AibotBot.deleteMany({}),
-      ScrapeRecord.deleteMany({}),
-      Alert.deleteMany({}),
-      MonitorList.deleteMany({}),
-    ]);
+    await connectTestDb();
+    await resetTables(['aibot_bindings', 'aibot_bots', 'scrape_records', 'alerts', 'monitor_lists']);
     const bot = await AibotBot.create({ userId: OWNER, botId: 'bot-iso', botSecret: 's', label: '隔离测试机器人', status: 'active' });
     await AibotBinding.create({
       userId: OWNER,
@@ -66,14 +58,8 @@ describe('数据隔离与取数形态', () => {
   });
 
   afterEach(async () => {
-    await Promise.all([
-      AibotBinding.deleteMany({}),
-      AibotBot.deleteMany({}),
-      ScrapeRecord.deleteMany({}),
-      Alert.deleteMany({}),
-      MonitorList.deleteMany({}),
-    ]);
-    await mongoose.disconnect();
+    await resetTables(['aibot_bindings', 'aibot_bots', 'scrape_records', 'alerts', 'monitor_lists']);
+    await disconnectTestDb();
   });
 
   it('getTodayPrice:同店多账号时,只回绑定归属账号的数据', async () => {

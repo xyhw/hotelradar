@@ -10,9 +10,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import ScrapeRecord from '../src/models/ScrapeRecord.mjs';
+import '../src/models/ScrapeRecord.mjs';
+import { rawMongooseModel } from '../test-support/db.mjs';
 import { buildRoomsStats } from '../src/services/scrapeService.mjs';
 
+const ScrapeRecord = rawMongooseModel('ScrapeRecord');
 const USER_ID = '507f1f77bcf86cd799439011';
 
 function makeRecord(rooms, futureRooms = null) {

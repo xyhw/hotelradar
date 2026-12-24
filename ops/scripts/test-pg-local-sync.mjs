@@ -28,9 +28,10 @@ const tgz = join(tmpdir(), 'hr-backend.tgz');
 console.log('[sync] 打包 backend 源码 ...');
 let r = spawnSync('tar', [
   '-czf', tgz, '-C', repo,
-  '--exclude=backend/node_modules', '--exclude=backend/.git',
+  '--exclude=node_modules', '--exclude=.git', '--exclude=.t3',
+  '--exclude=desktop/src-tauri/target', '--exclude=*/dist',
   '--exclude=backend/data/exports', '--exclude=backend/data/reports',
-  'backend',
+  '.',
 ], { stdio: 'inherit' });
 if (r.status !== 0) { console.error('[sync] tar 失败'); process.exit(1); }
 

@@ -1,14 +1,8 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import mongoose from 'mongoose';
 import express from 'express';
 import http from 'node:http';
 import jwt from 'jsonwebtoken';
-
-// 测试隔离约定:连独立测试库,绝不连生产库。
-// 本文件会 dropDatabase,因此必须用**专属库名**(hotelradar_test_aibot),
-// 否则会误删并发运行的其他测试文件的数据与索引。
-const MONGODB_TEST_URI = process.env.MONGO_TEST_URI_AIBOT || 'mongodb://127.0.0.1:27018/hotelradar_test_aibot';
 
 import aibotRoutes from '../src/routes/aibot.mjs';
 import authRoutes from '../src/routes/auth.mjs';
@@ -20,6 +14,9 @@ import UserGroup from '../src/models/UserGroup.mjs';
 import AibotIdentity from '../src/models/AibotIdentity.mjs';
 import { hashBindingCode } from '../src/aibot/bindingCode.mjs';
 import { setWecomBotFetchForTest, resetWecomBotRateStateForTest } from '../src/services/wecomBotService.mjs';
+import { connectTestDb, disconnectTestDb, resetTables, ensureUniqueIndexes } from '../test-support/db.mjs';
+
+const TABLES = ['users', 'aibot_bots', 'aibot_bindings', 'aibot_identities', 'monitor_lists', 'user_groups', 'feishu_apps', 'system_configs'];
 
 let server;
 let baseUrl;
@@ -64,11 +61,9 @@ const SECRET = 'SECRET-SHOULD-NEVER-LEAK-123456';
 
 describe('智能机器人与群绑定 API /api/aibot', () => {
   before(async () => {
-    await mongoose.connect(MONGODB_TEST_URI);
-    await mongoose.connection.db.dropDatabase();
-    // 唯一索引断言依赖索引已建(否则重复插入不会报错)
-    await AibotBot.syncIndexes();
-    await AibotBinding.syncIndexes();
+    await connectTestDb();
+    await resetTables(TABLES);
+    await ensureUniqueIndexes(['AibotBot', 'AibotBinding', 'AibotIdentity']);
     const app = express();
     app.use(express.json());
     app.use('/api/aibot', aibotRoutes);
@@ -78,9 +73,9 @@ describe('智能机器人与群绑定 API /api/aibot', () => {
   });
 
   after(async () => {
-    server?.close();
-    await mongoose.connection.db?.dropDatabase?.();
-    await mongoose.disconnect();
+    if (server) await new Promise((resolve) => server.close(resolve));
+    await resetTables(TABLES);
+    await disconnectTestDb();
   });
 
   it('未登录访问返回 401', async () => {

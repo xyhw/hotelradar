@@ -1,6 +1,6 @@
 // 通用 PG 模型工厂：一次实现，26 张表复用
 // 目标：提供与 Mongoose 同形的 API，让原有业务代码尽量少改
-import { query, newObjectId, getJsonbColumns, castJsonb } from './connection.mjs';
+import { query, newObjectId, getJsonbColumns, getTableColumns, castJsonb } from './connection.mjs';
 import { buildWhere, buildOrderBy, excludedFields } from './queryBuilder.mjs';
 import { translatePipeline } from './aggregate.mjs';
 
@@ -118,6 +118,7 @@ export function createModel(table, opts = {}) {
           const id = this._id;
           if (!id) throw new Error('save() 需要 _id');
           const jsonbSet = await getJsonbColumns(table);
+          const tableColumns = await getTableColumns(table);
           const sets = [];
           const params = [];
           let i = 1;
@@ -126,6 +127,7 @@ export function createModel(table, opts = {}) {
             // createdAt/updatedAt 由数据库维护，不参与 SET（否则与下方 now() 重复赋值）
             if (k === 'createdAt' || k === 'updatedAt') continue;
             const column = snake(k);
+            if (!tableColumns.has(column)) continue;
             sets.push(`"${column}" = $${i}`);
             params.push(castJsonb(column, v, jsonbSet));
             i += 1;
@@ -349,6 +351,11 @@ export function createModel(table, opts = {}) {
     },
 
     async create(doc) {
+      if (Array.isArray(doc)) {
+        const out = [];
+        for (const item of doc) out.push(await model.create(item));
+        return out;
+      }
       const full = { ...doc };
       // 套用 schema 默认值：仅对未提供(undefined)的键补默认值；显式传入的值（含 null）保持不变。
       const effectiveDefaults = await getDefaults();
@@ -359,6 +366,7 @@ export function createModel(table, opts = {}) {
       }
       if (!full._id) full._id = doc._id || newObjectId();
       const jsonbSet = await getJsonbColumns(table);
+      const tableColumns = await getTableColumns(table);
 
       const cols = [];
       const params = [full._id];
@@ -371,6 +379,7 @@ export function createModel(table, opts = {}) {
         // 显式 null 仍写入（与 Mongo save null 一致）。
         if (v === undefined) continue;
         const column = snake(k);
+        if (!tableColumns.has(column)) continue;
         cols.push(`"${column}"`);
         params.push(castJsonb(column, v, jsonbSet));
         marks.push(`$${i}`);
@@ -380,8 +389,8 @@ export function createModel(table, opts = {}) {
         `INSERT INTO "${table}" (_id${cols.length ? ', ' + cols.join(', ') : ''}) VALUES (${marks.join(', ')}) RETURNING *`,
         params,
       );
-      // insert 返回也要剔除敏感字段（create 的返回同样遵守 select:false 语义）
-      return materialize(res.rows[0]);
+      // 对齐 Mongoose：create 返回完整文档（select:false 只影响查询投影）
+      return withMethods(rowToDoc(res.rows[0]));
     },
 
     async insertMany(docs) {
@@ -403,11 +412,25 @@ export function createModel(table, opts = {}) {
       );
       if (res.rows.length) return materialize(res.rows[0]);
       if (o.upsert) {
-        const merged = {
-          ...filter,
-          ...(update.$set || {}),
+        const merged = { ...filter };
+        const flatUpdate = {
           ...Object.fromEntries(Object.entries(update).filter(([k]) => !k.startsWith('$'))),
+          ...(update.$set || {}),
         };
+        for (const [k, v] of Object.entries(flatUpdate)) {
+          if (v === undefined) continue;
+          if (!k.includes('.')) {
+            merged[k] = v;
+            continue;
+          }
+          const parts = k.split('.');
+          let target = merged;
+          for (let p = 0; p < parts.length - 1; p++) {
+            if (!target[parts[p]] || typeof target[parts[p]] !== 'object') target[parts[p]] = {};
+            target = target[parts[p]];
+          }
+          target[parts[parts.length - 1]] = v;
+        }
         return model.create(merged);
       }
       return null;
@@ -479,19 +502,42 @@ async function buildSet(update = {}, table) {
   const params = [];
   let i = 1;
   const jsonbSet = table ? await getJsonbColumns(table) : null;
+  const tableColumns = table ? await getTableColumns(table) : null;
+  const nestedJsonbSets = new Map();
 
   const direct = Object.fromEntries(Object.entries(update).filter(([k]) => !k.startsWith('$')));
   for (const [k, v] of Object.entries({ ...direct, ...(update.$set || {}) })) {
     // 对齐 Mongo：undefined（未提供）不 SET，避免被序列化成 NULL 覆盖列默认值/触发 NOT NULL。
     if (v === undefined) continue;
+    if (k.includes('.')) {
+      const parts = k.split('.');
+      if (!parts.every((p) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(p))) continue;
+      const column = snake(parts[0]);
+      if (!tableColumns || !tableColumns.has(column) || !jsonbSet || !jsonbSet.has(column)) continue;
+      if (!nestedJsonbSets.has(column)) nestedJsonbSets.set(column, []);
+      nestedJsonbSets.get(column).push({ path: parts.slice(1), value: v });
+      continue;
+    }
     const column = snake(k);
+    if (tableColumns && !tableColumns.has(column)) continue;
     sets.push(`"${column}" = $${i}`);
     // JSONB 列的对象/数组必须先 JSON.stringify，否则 pg 报 invalid input syntax for type json
     params.push(castJsonb(column, v, jsonbSet));
     i += 1;
   }
+  for (const [column, items] of nestedJsonbSets) {
+    let expr = `COALESCE("${column}", '{}'::jsonb)`;
+    for (const item of items) {
+      params.push(item.path);
+      params.push(JSON.stringify(item.value));
+      expr = `jsonb_set(${expr}, $${i}::text[], $${i + 1}::jsonb, true)`;
+      i += 2;
+    }
+    sets.push(`"${column}" = ${expr}`);
+  }
   for (const [k, v] of Object.entries(update.$inc || {})) {
     const c = snake(k);
+    if (tableColumns && !tableColumns.has(c)) continue;
     sets.push(`"${c}" = COALESCE("${c}", 0) + $${i}`);
     params.push(v);
     i += 1;

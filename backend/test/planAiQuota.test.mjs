@@ -9,8 +9,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const MONGODB_TEST_URI = process.env.MONGO_TEST_URI_AIQUOTA || 'mongodb://127.0.0.1:27018/hotelradar_test_aiquota';
-
 import {
   applyLlmAdviceIfEnabled,
   makeCacheKey,
@@ -23,6 +21,9 @@ import SystemConfig from '../src/models/SystemConfig.mjs';
 import User from '../src/models/User.mjs';
 import { generateDailyReport } from '../src/services/aiDailyReportService.mjs';
 import { getUserEntitlements, DEFAULT_PLAN_DEFINITIONS } from '../src/services/entitlements.mjs';
+import { connectTestDb, disconnectTestDb, resetTables } from '../test-support/db.mjs';
+
+const TABLES = ['users', 'system_configs', 'operation_logs', 'range_advice_caches'];
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const readSrc = (rel) => fs.readFileSync(path.resolve(__dirname, rel), 'utf8');
@@ -31,7 +32,7 @@ const baseAdvice = { summary: '规则版建议', sampleCount: 3, action: '保持
 
 function makeUser(overrides = {}) {
   return {
-    _id: new mongoose.Types.ObjectId(),
+    _id: new mongoose.Types.ObjectId().toString(),
     plan: 'free',
     isActive: true,
     ...overrides,
@@ -71,12 +72,13 @@ async function createUser(overrides = {}) {
 }
 
 before(async () => {
-  await mongoose.connect(MONGODB_TEST_URI);
-  await mongoose.connection.db.dropDatabase();
+  await connectTestDb();
+  await resetTables(TABLES);
 });
 
 after(async () => {
-  await mongoose.disconnect();
+  await resetTables(TABLES);
+  await disconnectTestDb();
 });
 
 describe('B2.3 纯函数：北京时间窗口边界', () => {

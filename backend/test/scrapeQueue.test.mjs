@@ -1,7 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import ScrapeJob from '../src/models/ScrapeJob.mjs';
+import '../src/models/ScrapeJob.mjs';
+import { rawMongooseModel } from '../test-support/db.mjs';
+
+const ScrapeJob = rawMongooseModel('ScrapeJob');
 
 describe('unified scrape queue model contract', () => {
   it('records per-competitor outcomes separately from the aggregate job state', () => {

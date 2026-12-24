@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import mongoose from 'mongoose';
+import { connectTestDb, disconnectTestDb, resetAllTables } from '../test-support/db.mjs';
 
 // v2 修复：默认连独立测试库 hotelradar_test（沿用 syncIndexes.test.mjs 范式），绝不连生产库。
 // 背景：曾默认连生产库泄漏 test-openid/TEST-HOTEL/HZTEST 数据，残留监控被调度采集
@@ -39,9 +39,9 @@ function authHeaders() {
 }
 
 // 开跑前清空测试库（幂等：上一次运行中断的残留一并清除）
-await mongoose.connect(MONGODB_TEST_URI);
-await mongoose.connection.dropDatabase();
-await mongoose.disconnect();
+await connectTestDb();
+await resetAllTables();
+await disconnectTestDb();
 
 test('boot test server', async () => {
   serverProc = spawn(process.execPath, ['src/app.mjs'], {
@@ -359,9 +359,9 @@ test('teardown test server', async () => {
   }
   // 收尾清场：测试库 drop（断言中断时残留也只存在于测试库）
   try {
-    await mongoose.connect(MONGODB_TEST_URI);
-    await mongoose.connection.dropDatabase();
-    await mongoose.disconnect();
+    await connectTestDb();
+    await resetAllTables();
+    await disconnectTestDb();
   } catch {}
   assert.ok(true);
 });

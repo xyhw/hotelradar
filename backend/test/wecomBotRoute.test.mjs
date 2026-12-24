@@ -1,13 +1,12 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import mongoose from 'mongoose';
 import express from 'express';
 import http from 'node:http';
 import jwt from 'jsonwebtoken';
 
-const MONGODB_TEST_URI = process.env.MONGO_TEST_URI || 'mongodb://127.0.0.1:27018/hotelradar_test';
 import authRoutes from '../src/routes/auth.mjs';
 import User from '../src/models/User.mjs';
+import { connectTestDb, disconnectTestDb, resetTables } from '../test-support/db.mjs';
 
 let server;
 let baseUrl;
@@ -41,7 +40,8 @@ async function createTestUser(extra = {}) {
 
 describe('全局告警通知配置 API', () => {
   before(async () => {
-    await mongoose.connect(MONGODB_TEST_URI);
+    await connectTestDb();
+    await resetTables(['users']);
     const app = express();
     app.use(express.json());
     app.use('/api/auth', authRoutes);
@@ -50,9 +50,9 @@ describe('全局告警通知配置 API', () => {
   });
 
   after(async () => {
-    server?.close();
-    await mongoose.connection.db?.dropDatabase?.();
-    await mongoose.disconnect();
+    if (server) await new Promise((resolve) => server.close(resolve));
+    await resetTables(['users']);
+    await disconnectTestDb();
   });
 
   it('未登录返回 401', async () => {

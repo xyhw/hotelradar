@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { rawMongooseModel } from '../test-support/db.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const serviceSrc = readFileSync(join(__dirname, '../src/services/scrapeService.mjs'), 'utf8');
@@ -26,7 +27,8 @@ describe('① 竞对 upsert 时间口径统一', () => {
 
 describe('② OperationLog 90 天 TTL', () => {
   it('createdAt 上必须挂 90 天 TTL 索引', async () => {
-    const M = (await import('../src/models/OperationLog.mjs')).default;
+    await import('../src/models/OperationLog.mjs');
+    const M = rawMongooseModel('OperationLog');
     const ttl = M.schema.indexes().find(([, opts]) => opts && opts.expireAfterSeconds != null);
     assert.ok(ttl, '必须定义 TTL 索引（日报/配额/冷却最长只看当月，90 天删除安全）');
     const [keys, opts] = ttl;

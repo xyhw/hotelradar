@@ -42,4 +42,4 @@ export default usePg
   : mongoModel;
 // 确保空间索引就位（字段后加的场景下旧表残留索引，$nearSphere 缺索引会直接报错；
 // 显式同步一次，失败静默——查询层已有 catch 退化）
-mongoose.model('GeoHotelCache').syncIndexes().catch(() => {});
+if (!usePg) mongoose.model('GeoHotelCache').syncIndexes().catch(() => {});

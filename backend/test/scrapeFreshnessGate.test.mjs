@@ -11,26 +11,33 @@ import { describe, it, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 
 import mongoose from 'mongoose';
-import { ObjectId } from 'mongodb';
+import ScrapeRecord from '../src/models/ScrapeRecord.mjs';
+import { connectTestDb, disconnectTestDb, resetTables } from '../test-support/db.mjs';
 
-const MONGODB_TEST_URI = process.env.MONGO_TEST_URI_FRESHNESS_GATE
-  || 'mongodb://127.0.0.1:27018/hotelradar_test_freshness_gate';
+const oid = () => new mongoose.Types.ObjectId().toString();
+const insertRecord = (over = {}) => ScrapeRecord.create({
+  userId: oid(),
+  hotelId: 'huazhu:9026115',
+  providerId: 'huazhu',
+  providerHotelId: '9026115',
+  date: '2026-11-07',
+  ...over,
+});
 
 describe('统一采集快照门 findFreshSnapshot', () => {
   beforeEach(async () => {
-    if (mongoose.connection.readyState !== 1) await mongoose.connect(MONGODB_TEST_URI);
-    await mongoose.connection.collection('scraperecords').deleteMany({});
+    await connectTestDb();
+    await resetTables(['scrape_records']);
   });
   after(async () => {
-    await mongoose.disconnect().catch(() => {});
+    await resetTables(['scrape_records']);
+    await disconnectTestDb();
   });
 
   it('窗口内有任意用户的记录 → 命中复用（跨用户共享）', async () => {
     const { findFreshSnapshot } = await import('../src/services/scrapeFreshnessGate.mjs');
-    const c = mongoose.connection.db;
     const now = Date.now();
-    await c.collection('scraperecords').insertOne({
-      userId: new ObjectId(), hotelId: 'huazhu:9026115', date: '2026-11-07',
+    await insertRecord({
       minPrice: 289, rooms: [{ name: '大床房', minPrice: 289, stock: 5 }],
       scrapedAt: new Date(now - 10 * 60000), // 10 分钟前，别的用户采的
     });
@@ -41,10 +48,8 @@ describe('统一采集快照门 findFreshSnapshot', () => {
 
   it('超出窗口 → 不命中（正常抓取）', async () => {
     const { findFreshSnapshot } = await import('../src/services/scrapeFreshnessGate.mjs');
-    const c = mongoose.connection.db;
     const now = Date.now();
-    await c.collection('scraperecords').insertOne({
-      userId: new ObjectId(), hotelId: 'huazhu:9026115', date: '2026-11-07',
+    await insertRecord({
       minPrice: 289, scrapedAt: new Date(now - 25 * 60000), // 25 分钟前（>10min 窗口）
     });
     const hit = await findFreshSnapshot('huazhu:9026115', { windowMin: 10, now });
@@ -53,22 +58,16 @@ describe('统一采集快照门 findFreshSnapshot', () => {
 
   it('不同门店互不影响', async () => {
     const { findFreshSnapshot } = await import('../src/services/scrapeFreshnessGate.mjs');
-    const c = mongoose.connection.db;
     const now = Date.now();
-    await c.collection('scraperecords').insertOne({
-      userId: new ObjectId(), hotelId: 'huazhu:9026115', minPrice: 289, scrapedAt: new Date(now - 60000),
-    });
+    await insertRecord({ minPrice: 289, scrapedAt: new Date(now - 60000) });
     const hit = await findFreshSnapshot('huazhu:4670001', { windowMin: 10, now });
     assert.equal(hit, null, 'A 店命中不挡 B 店');
   });
 
   it('缺 minPrice（无效快照）不命中', async () => {
     const { findFreshSnapshot } = await import('../src/services/scrapeFreshnessGate.mjs');
-    const c = mongoose.connection.db;
     const now = Date.now();
-    await c.collection('scraperecords').insertOne({
-      userId: new ObjectId(), hotelId: 'huazhu:9026115', minPrice: 0, rooms: [], scrapedAt: new Date(now - 60000),
-    });
+    await insertRecord({ minPrice: 0, rooms: [], scrapedAt: new Date(now - 60000) });
     const hit = await findFreshSnapshot('huazhu:9026115', { windowMin: 10, now });
     assert.equal(hit, null, '无价格的空快照不能当作可复用数据');
   });
@@ -119,21 +118,21 @@ describe('快照 → 采集数据形态转换 recordToScrapeData', () => {
 });
 describe('快照门 now 上界（防复用未来数据）', () => {
   beforeEach(async () => {
-    if (mongoose.connection.readyState !== 1) await mongoose.connect(MONGODB_TEST_URI);
-    await mongoose.connection.collection('scraperecords').deleteMany({});
+    await connectTestDb();
+    await resetTables(['scrape_records']);
   });
   // 末尾必须断开，否则测试进程会挂着连接直到超时（导致全量套件假超时）
   after(async () => {
-    await mongoose.disconnect().catch(() => {});
+    await resetTables(['scrape_records']);
+    await disconnectTestDb();
   });
 
   it('未来时间的记录不可复用（now 上界）', async () => {
     const { findFreshSnapshot } = await import('../src/services/scrapeFreshnessGate.mjs');
-    const c = mongoose.connection.db;
     const now = Date.now();
     // 一条「未来」记录（比 now 晚 1 小时）
-    await c.collection('scraperecords').insertOne({
-      userId: new ObjectId(), hotelId: 'huazhu:9026115', minPrice: 289,
+    await insertRecord({
+      minPrice: 289,
       scrapedAt: new Date(now + 60 * 60000),
     });
     const hit = await findFreshSnapshot('huazhu:9026115', { windowMin: 10, now });
@@ -142,11 +141,10 @@ describe('快照门 now 上界（防复用未来数据）', () => {
 
   it('窗口内过去记录正常命中，未来记录不影响（混合场景）', async () => {
     const { findFreshSnapshot } = await import('../src/services/scrapeFreshnessGate.mjs');
-    const c = mongoose.connection.db;
     const now = Date.now();
-    await c.collection('scraperecords').insertMany([
-      { userId: new ObjectId(), hotelId: 'huazhu:9026115', minPrice: 289, scrapedAt: new Date(now - 5 * 60000) },
-      { userId: new ObjectId(), hotelId: 'huazhu:9026115', minPrice: 999, scrapedAt: new Date(now + 30 * 60000) },
+    await ScrapeRecord.insertMany([
+      { userId: oid(), hotelId: 'huazhu:9026115', providerId: 'huazhu', providerHotelId: '9026115', date: '2026-11-07', minPrice: 289, scrapedAt: new Date(now - 5 * 60000) },
+      { userId: oid(), hotelId: 'huazhu:9026115', providerId: 'huazhu', providerHotelId: '9026115', date: '2026-11-07', minPrice: 999, scrapedAt: new Date(now + 30 * 60000) },
     ]);
     const hit = await findFreshSnapshot('huazhu:9026115', { windowMin: 10, now });
     assert.ok(hit, '应命中窗口内的过去记录');
@@ -155,11 +153,8 @@ describe('快照门 now 上界（防复用未来数据）', () => {
 
   it('窗口边界：恰好 now 的记录算命中（含等号）', async () => {
     const { findFreshSnapshot } = await import('../src/services/scrapeFreshnessGate.mjs');
-    const c = mongoose.connection.db;
     const now = Date.now();
-    await c.collection('scraperecords').insertOne({
-      userId: new ObjectId(), hotelId: 'huazhu:9026115', minPrice: 289, scrapedAt: new Date(now),
-    });
+    await insertRecord({ minPrice: 289, scrapedAt: new Date(now) });
     const hit = await findFreshSnapshot('huazhu:9026115', { windowMin: 10, now });
     assert.ok(hit, 'now 时刻的记录应命中');
   });

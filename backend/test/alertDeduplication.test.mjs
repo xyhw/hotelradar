@@ -5,23 +5,25 @@ import mongoose from 'mongoose';
 import dayjs from 'dayjs';
 import Alert from '../src/models/Alert.mjs';
 import { recordOrAggregateAlert, archiveExpiredAlerts } from '../src/services/alertService.mjs';
+import { connectTestDb, disconnectTestDb, resetTables, rawMongooseModel } from '../test-support/db.mjs';
 
-const MONGO_URI = process.env.MONGO_TEST_URI || 'mongodb://127.0.0.1:27018/hotelradar_test';
+const oid = () => new mongoose.Types.ObjectId().toString();
+const AlertSchema = rawMongooseModel('Alert');
 
 test.before(async () => {
-  if (mongoose.connection.readyState === 0) {
-    await mongoose.connect(MONGO_URI);
-  }
+  await connectTestDb();
+  await resetTables(['alerts']);
 });
 
 test.after(async () => {
-  await mongoose.disconnect();
+  await resetTables(['alerts']);
+  await disconnectTestDb();
 });
 
 test('P0-A: 同规则不同竞对各自独立条目（不张冠李戴），同竞对同日聚合', async () => {
-  const userId = new mongoose.Types.ObjectId();
+  const userId = oid();
   const hotelId = 'TEST_COMP_H';
-  const ruleId = new mongoose.Types.ObjectId();
+  const ruleId = oid();
 
   await Alert.deleteMany({ userId, hotelId });
 
@@ -61,9 +63,9 @@ test('P0-A: 同规则不同竞对各自独立条目（不张冠李戴），同�
 });
 
 test('P0-A: 无竞对维度告警不会误匹同规则的竞对告警行', async () => {
-  const userId = new mongoose.Types.ObjectId();
+  const userId = oid();
   const hotelId = 'TEST_METRIC_H';
-  const ruleId = new mongoose.Types.ObjectId();
+  const ruleId = oid();
   await Alert.deleteMany({ userId, hotelId });
 
   // 先造一条带竞对维度的告警（同日、同规则）
@@ -95,8 +97,8 @@ test('P0-A: 无竞对维度告警不会误匹同规则的竞对告警行', async
 });
 
 test('Alert model accepts occurrenceCount and timestamp fields', () => {
-  const alert = new Alert({
-    userId: new mongoose.Types.ObjectId(),
+  const alert = new AlertSchema({
+    userId: oid(),
     hotelId: 'TEST_H1',
     type: 'stock_low',
     title: '测试预警',
@@ -111,9 +113,9 @@ test('Alert model accepts occurrenceCount and timestamp fields', () => {
 });
 
 test('recordOrAggregateAlert increments occurrenceCount when same rule fires in same day', async () => {
-  const userId = new mongoose.Types.ObjectId();
+  const userId = oid();
   const hotelId = 'TEST_H2';
-  const ruleId = new mongoose.Types.ObjectId();
+  const ruleId = oid();
 
   await Alert.deleteMany({ userId, hotelId });
 
@@ -154,7 +156,7 @@ test('recordOrAggregateAlert increments occurrenceCount when same rule fires in 
 });
 
 test('archiveExpiredAlerts updates pending alerts older than 7 days to expired', async () => {
-  const userId = new mongoose.Types.ObjectId();
+  const userId = oid();
   const hotelId = 'TEST_H3';
 
   await Alert.deleteMany({ userId, hotelId });

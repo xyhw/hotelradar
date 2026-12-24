@@ -3,23 +3,25 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import mongoose from 'mongoose';
 import AibotIdentity from '../src/models/AibotIdentity.mjs';
+import { connectTestDb, disconnectTestDb, resetTables, ensureUniqueIndexes } from '../test-support/db.mjs';
+
+const oid = () => new mongoose.Types.ObjectId().toString();
 
 describe('AibotIdentity 模型', () => {
   before(async () => {
-    // 专属测试库:避免与共享库 hotelradar_test(其他文件会 dropDatabase)互相踩踏
-    const uri = process.env.MONGO_TEST_URI_AIBOT || 'mongodb://127.0.0.1:27018/hotelradar_test_aibot_identity';
-    await mongoose.connect(uri);
-    await AibotIdentity.syncIndexes();
+    await connectTestDb();
+    await resetTables(['aibot_identities']);
+    await ensureUniqueIndexes(['AibotIdentity']);
   });
   after(async () => {
-    await AibotIdentity.deleteMany({});
-    await mongoose.disconnect();
+    await resetTables(['aibot_identities']);
+    await disconnectTestDb();
   });
 
   it('创建 pending 身份，默认字段正确', async () => {
     const doc = await AibotIdentity.create({
-      userId: new mongoose.Types.ObjectId(),
-      botRef: new mongoose.Types.ObjectId(),
+      userId: oid(),
+      botRef: oid(),
       wecomUserid: 'zhangsan',
     });
     assert.equal(doc.status, 'pending');
@@ -29,25 +31,25 @@ describe('AibotIdentity 模型', () => {
   });
 
   it('同一机器人下同一 wecomUserid 的 active 身份不可重复(条件唯一索引)', async () => {
-    const botRef = new mongoose.Types.ObjectId();
-    await AibotIdentity.create({ userId: new mongoose.Types.ObjectId(), botRef, wecomUserid: 'dup', status: 'active' });
+    const botRef = oid();
+    await AibotIdentity.create({ userId: oid(), botRef, wecomUserid: 'dup', status: 'active' });
     await assert.rejects(
-      () => AibotIdentity.create({ userId: new mongoose.Types.ObjectId(), botRef, wecomUserid: 'dup', status: 'active' }),
-      (err) => err.code === 11000,
+      () => AibotIdentity.create({ userId: oid(), botRef, wecomUserid: 'dup', status: 'active' }),
+      (err) => err.code === 11000 || err.code === '23505',
     );
   });
 
   it('不同机器人下同一 wecomUserid 的 active 身份可共存(跨机器人隔离)', async () => {
     // 两条都置 active,确保真的受唯一索引约束,以验证隔离维度是 botRef
     const a = await AibotIdentity.create({
-      userId: new mongoose.Types.ObjectId(),
-      botRef: new mongoose.Types.ObjectId(),
+      userId: oid(),
+      botRef: oid(),
       wecomUserid: 'shared-id',
       status: 'active',
     });
     const b = await AibotIdentity.create({
-      userId: new mongoose.Types.ObjectId(),
-      botRef: new mongoose.Types.ObjectId(),
+      userId: oid(),
+      botRef: oid(),
       wecomUserid: 'shared-id',
       status: 'active',
     });
@@ -55,21 +57,21 @@ describe('AibotIdentity 模型', () => {
   });
 
   it('多个 pending 身份(wecomUserid 为空串)可共存', async () => {
-    const botRef = new mongoose.Types.ObjectId();
-    const a = await AibotIdentity.create({ userId: new mongoose.Types.ObjectId(), botRef, wecomUserid: '' });
-    const b = await AibotIdentity.create({ userId: new mongoose.Types.ObjectId(), botRef, wecomUserid: '' });
+    const botRef = oid();
+    const a = await AibotIdentity.create({ userId: oid(), botRef, wecomUserid: '' });
+    const b = await AibotIdentity.create({ userId: oid(), botRef, wecomUserid: '' });
     assert.notEqual(String(a._id), String(b._id));
   });
 
   it('isActive 按 status 判定', async () => {
     const pending = await AibotIdentity.create({
-      userId: new mongoose.Types.ObjectId(),
-      botRef: new mongoose.Types.ObjectId(),
+      userId: oid(),
+      botRef: oid(),
       wecomUserid: 'p1',
     });
     const active = await AibotIdentity.create({
-      userId: new mongoose.Types.ObjectId(),
-      botRef: new mongoose.Types.ObjectId(),
+      userId: oid(),
+      botRef: oid(),
       wecomUserid: 'a1',
       status: 'active',
     });
@@ -79,9 +81,9 @@ describe('AibotIdentity 模型', () => {
 
   it('飞书平台身份：创建与默认值正确', async () => {
     const doc = await AibotIdentity.create({
-      userId: new mongoose.Types.ObjectId(),
+      userId: oid(),
       platform: 'feishu',
-      feishuAppRef: new mongoose.Types.ObjectId(),
+      feishuAppRef: oid(),
       feishuOpenId: 'ou_123456',
       feishuUnionId: 'on_abcdef',
       feishuTenantKey: 't_key_1',
@@ -91,13 +93,13 @@ describe('AibotIdentity 模型', () => {
     assert.equal(doc.feishuOpenId, 'ou_123456');
     assert.equal(doc.feishuUnionId, 'on_abcdef');
     assert.equal(doc.feishuTenantKey, 't_key_1');
-    assert.equal(doc.botRef, undefined);
+    assert.ok(doc.botRef == null, '飞书身份不应绑定企微机器人');
   });
 
   it('飞书平台身份：同一 feishuAppRef 下同一 feishuOpenId 的 active 身份唯一', async () => {
-    const feishuAppRef = new mongoose.Types.ObjectId();
+    const feishuAppRef = oid();
     await AibotIdentity.create({
-      userId: new mongoose.Types.ObjectId(),
+      userId: oid(),
       platform: 'feishu',
       feishuAppRef,
       feishuOpenId: 'ou_dup',
@@ -105,29 +107,29 @@ describe('AibotIdentity 模型', () => {
     });
     await assert.rejects(
       () => AibotIdentity.create({
-        userId: new mongoose.Types.ObjectId(),
+        userId: oid(),
         platform: 'feishu',
         feishuAppRef,
         feishuOpenId: 'ou_dup',
         status: 'active',
       }),
-      (err) => err.code === 11000,
+      (err) => err.code === 11000 || err.code === '23505',
     );
   });
 
   it('飞书与企微 active 身份互不冲突，同用户可双平台并存', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = oid();
     const wecomDoc = await AibotIdentity.create({
       userId,
       platform: 'wecom',
-      botRef: new mongoose.Types.ObjectId(),
+      botRef: oid(),
       wecomUserid: 'shared_uname',
       status: 'active',
     });
     const feishuDoc = await AibotIdentity.create({
       userId,
       platform: 'feishu',
-      feishuAppRef: new mongoose.Types.ObjectId(),
+      feishuAppRef: oid(),
       feishuOpenId: 'ou_shared_uname',
       status: 'active',
     });

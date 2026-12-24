@@ -4,12 +4,9 @@
 // 真测试库隔离约定同 aibotRoutes：专属库名，绝不连生产库。
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import mongoose from 'mongoose';
 import express from 'express';
 import http from 'node:http';
 import jwt from 'jsonwebtoken';
-
-const MONGODB_TEST_URI = process.env.MONGO_TEST_URI_CHANNELS || 'mongodb://127.0.0.1:27018/hotelradar_test_channels';
 
 import reportsRoutes from '../src/routes/reports.mjs';
 import monitorRoutes from '../src/routes/monitor.mjs';
@@ -26,6 +23,9 @@ import {
   isChannelEnabled,
   canUseChannel,
 } from '../src/services/notifyChannels.mjs';
+import { connectTestDb, disconnectTestDb, resetTables } from '../test-support/db.mjs';
+
+const TABLES = ['users', 'system_configs', 'monitor_lists', 'operation_logs', 'scrape_jobs', 'scrape_records', 'alerts'];
 
 function tokenFor(u) {
   return jwt.sign({ userId: String(u._id) }, process.env.JWT_SECRET || 'dev_secret');
@@ -60,8 +60,8 @@ async function api(method, path, { token, body } = {}) {
 }
 
 before(async () => {
-  await mongoose.connect(MONGODB_TEST_URI);
-  await mongoose.connection.db.dropDatabase();
+  await connectTestDb();
+  await resetTables(TABLES);
 
   const app = express();
   app.use(express.json());
@@ -75,7 +75,8 @@ before(async () => {
 
 after(async () => {
   if (server) await new Promise((resolve) => server.close(resolve));
-  await mongoose.disconnect();
+  await resetTables(TABLES);
+  await disconnectTestDb();
 });
 
 describe('B2.4 通道注册表结构', () => {

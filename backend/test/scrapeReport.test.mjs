@@ -12,7 +12,10 @@ import {
   fireScrapeReport,
 } from '../src/services/scrapeReportService.mjs';
 import { buildDailyReportContent, generateDailyReport } from '../src/services/aiDailyReportService.mjs';
-import User from '../src/models/User.mjs';
+import '../src/models/User.mjs';
+import { rawMongooseModel } from '../test-support/db.mjs';
+
+const User = rawMongooseModel('User');
 
 describe('采集播报:频率档位', () => {
   it('三档枚举与 User 模型一致', () => {

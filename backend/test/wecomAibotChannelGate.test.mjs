@@ -12,15 +12,11 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
-import mongoose from 'mongoose';
-
-const MONGODB_TEST_URI = process.env.MONGO_TEST_URI_WECOM_GATE
-  || 'mongodb://127.0.0.1:27018/hotelradar_test_wecom_gate';
+import SystemConfig from '../src/models/SystemConfig.mjs';
+import { connectTestDb, disconnectTestDb, resetTables } from '../test-support/db.mjs';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 async function setChannelConfig(enabled) {
-  const SystemConfig = mongoose.models.SystemConfig
-    || (await import('../src/models/SystemConfig.mjs')).default;
   const row = await SystemConfig.findOne({ key: 'admin.channels' }).lean();
   const value = { ...(row?.value || {}), wecom_aibot: { enabled, config: {} } };
   await SystemConfig.findOneAndUpdate(
@@ -32,11 +28,15 @@ async function setChannelConfig(enabled) {
 
 describe('① 通道闸 isWecomAibotPaused', () => {
   beforeEach(async () => {
-    if (mongoose.connection.readyState !== 1) await mongoose.connect(MONGODB_TEST_URI);
+    await connectTestDb();
+    await resetTables(['system_configs']);
     const { resetWecomAibotGateMemo } = await import('../src/aibot/channelGate.mjs');
     resetWecomAibotGateMemo();
   });
-  after(async () => { await mongoose.disconnect().catch(() => {}); });
+  after(async () => {
+    await resetTables(['system_configs']);
+    await disconnectTestDb();
+  });
 
   it('wecom_aibot 显式 false → 暂停', async () => {
     await setChannelConfig(false);
@@ -51,8 +51,6 @@ describe('① 通道闸 isWecomAibotPaused', () => {
   });
 
   it('配置缺失 → 放行（与注册表默认启用一致）', async () => {
-    const SystemConfig = mongoose.models.SystemConfig
-      || (await import('../src/models/SystemConfig.mjs')).default;
     await SystemConfig.findOneAndDelete({ key: 'admin.channels' });
     const { isWecomAibotPaused, resetWecomAibotGateMemo } = await import('../src/aibot/channelGate.mjs');
     resetWecomAibotGateMemo();
@@ -62,11 +60,15 @@ describe('① 通道闸 isWecomAibotPaused', () => {
 
 describe('② 桥 /push 出站总闸', () => {
   beforeEach(async () => {
-    if (mongoose.connection.readyState !== 1) await mongoose.connect(MONGODB_TEST_URI);
+    await connectTestDb();
+    await resetTables(['system_configs']);
     const { resetWecomAibotGateMemo } = await import('../src/aibot/channelGate.mjs');
     resetWecomAibotGateMemo();
   });
-  after(async () => { await mongoose.disconnect().catch(() => {}); });
+  after(async () => {
+    await resetTables(['system_configs']);
+    await disconnectTestDb();
+  });
 
   it('暂停中：POST /push 直接拒绝（ok:false + channel_disabled），不触达连接池', async () => {
     await setChannelConfig(false);

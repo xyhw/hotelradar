@@ -45,6 +45,26 @@ export function buildWhere(filter = {}, startIndex = 1, jsonbSet = null) {
     for (const [key, raw] of Object.entries(cond || {})) {
       if (raw === undefined) continue;
 
+      // GeoJSON 球面查询：PG 侧用 lat/lng 列计算球面距离（米），对齐 Mongo $nearSphere 过滤语义
+      if (key === 'location' && raw && typeof raw === 'object' && raw.$nearSphere) {
+        const geo = raw.$nearSphere || {};
+        const coords = geo.$geometry?.coordinates;
+        if (Array.isArray(coords) && coords.length === 2) {
+          const [lng, lat] = coords.map(Number);
+          const maxDistance = Number(geo.$maxDistance);
+          if ([lng, lat, maxDistance].every(Number.isFinite) && maxDistance > 0) {
+            values.push(lat, lng, maxDistance);
+            parts.push(`(6371000 * acos(LEAST(1, GREATEST(-1,
+              SIN(RADIANS($${idx})) * SIN(RADIANS("lat")) +
+              COS(RADIANS($${idx})) * COS(RADIANS("lat")) *
+              COS(RADIANS("lng") - RADIANS($${idx + 1}))
+            )))) <= $${idx + 2}`);
+            idx += 3;
+          }
+        }
+        continue;
+      }
+
       if (key === '$or') {
         const subs = (raw || []).map((c) => walk(c)).filter((s) => s && s !== 'TRUE');
         if (subs.length) parts.push(`(${subs.join(' OR ')})`);

@@ -1,13 +1,8 @@
 import { describe, it, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import mongoose from 'mongoose';
 import express from 'express';
 import http from 'node:http';
 import jwt from 'jsonwebtoken';
-
-// 专属测试数据库(绝不碰生产与普通 aibot 库)
-const MONGODB_TEST_URI = process.env.MONGO_TEST_URI_ROBOT_GROUPS
-  || 'mongodb://127.0.0.1:27018/hotelradar_test_robot_groups';
 
 import adminRoutes from '../src/routes/admin.mjs';
 import aibotRoutes from '../src/routes/aibot.mjs';
@@ -17,9 +12,11 @@ import AibotBot from '../src/models/AibotBot.mjs';
 import AibotBinding from '../src/models/AibotBinding.mjs';
 import UserGroup from '../src/models/UserGroup.mjs';
 import MonitorList from '../src/models/MonitorList.mjs';
+import { connectTestDb, disconnectTestDb, resetTables } from '../test-support/db.mjs';
 
 let server;
 let baseUrl;
+const TABLES = ['users', 'aibot_bots', 'aibot_bindings', 'user_groups', 'monitor_lists', 'system_configs'];
 
 async function api(method, path, { token, body } = {}) {
   const res = await fetch(`${baseUrl}${path}`, {
@@ -66,8 +63,8 @@ describe('机器人分组 API 与组织隔离', () => {
 
   before(async () => {
     process.env.JWT_SECRET = 'test_secret_for_robot_groups';
-    await mongoose.connect(MONGODB_TEST_URI);
-    await mongoose.connection.dropDatabase().catch(() => {});
+    await connectTestDb();
+    await resetTables(TABLES);
 
     const app = express();
     app.use(express.json());
@@ -88,8 +85,8 @@ describe('机器人分组 API 与组织隔离', () => {
 
   after(async () => {
     if (server) await new Promise((r) => server.close(r));
-    await mongoose.connection.dropDatabase().catch(() => {});
-    await mongoose.disconnect().catch(() => {});
+    await resetTables(TABLES);
+    await disconnectTestDb();
   });
 
   it('非管理员访问 admin 接口返回 403', async () => {

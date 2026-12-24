@@ -198,9 +198,8 @@ CREATE TABLE IF NOT EXISTS scrape_jobs (
   updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_job_claim ON scrape_jobs (status, provider_id, created_at);
--- 与 Mongo ScrapeJob 的 {parentJobId, jobType} 唯一索引对齐，防止重复派生 future7d 任务
-CREATE UNIQUE INDEX IF NOT EXISTS uq_job_parent_type
-  ON scrape_jobs (parent_job_id, job_type) WHERE parent_job_id IS NOT NULL;
+-- 与 Mongo ScrapeJob 的 {parentJobId, jobType} 唯一索引对齐（含 status 条件），
+-- 由 syncPgIndexes 在启动时统一创建，避免与 Mongo partialFilterExpression 语义漂移。
 CREATE INDEX IF NOT EXISTS idx_job_user ON scrape_jobs (user_id);
 
 -- ============================================================

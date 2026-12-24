@@ -30,7 +30,11 @@ export function deriveDefaultsFromMongoose(model) {
     // 统一产出“求值函数”，由 create() 调用；按字段类型做必要转换：
     if (instance === 'Date') {
       // Date 默认值（Date.now 等）求值可能得到毫秒数，需包成 Date 才能写 TIMESTAMPTZ
-      out[key] = () => { const v = typeof dv === 'function' ? dv() : dv; return v instanceof Date ? v : new Date(v); };
+      out[key] = () => {
+        const v = typeof dv === 'function' ? dv() : dv;
+        if (v === null || v === undefined) return null;
+        return v instanceof Date ? v : new Date(v);
+      };
     } else if (instance === 'Array') {
       out[key] = () => { const v = typeof dv === 'function' ? dv() : dv; return Array.isArray(v) ? [...v] : []; };
     } else if (typeof dv === 'function') {

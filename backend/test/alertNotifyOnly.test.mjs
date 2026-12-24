@@ -28,33 +28,31 @@ describe('A1 告警文案去互动（纯通知语义）', () => {
   });
 });
 
-// ---- A2 归档同步已读（需真实 Mongo，项目范式）----
-import mongoose from 'mongoose';
-const MONGODB_TEST_URI = process.env.MONGO_TEST_URI_ALERT_READ
-  || 'mongodb://127.0.0.1:27018/hotelradar_test_alert_read';
+// ---- A2 归档同步已读（真实测试库）----
+import Alert from '../src/models/Alert.mjs';
+import { connectTestDb, disconnectTestDb, resetTables } from '../test-support/db.mjs';
 
 describe('A2 归档同步已读', () => {
   beforeEach(async () => {
-    if (mongoose.connection.readyState !== 1) await mongoose.connect(MONGODB_TEST_URI);
-    await mongoose.connection.collection('alerts').deleteMany({});
+    await connectTestDb();
+    await resetTables(['alerts']);
   });
-  // 断开连接：否则 node --test 进程因连接池挂住超时（54s 假红）
   after(async () => {
-    await mongoose.disconnect().catch(() => {});
+    await resetTables(['alerts']);
+    await disconnectTestDb();
   });
 
   it('archiveExpiredAlerts 归档时同步 isRead:true', async () => {
     const { archiveExpiredAlerts } = await import('../src/services/alertService.mjs');
-    const c = mongoose.connection.collection('alerts');
-    const uid = new (await import('mongodb')).ObjectId();
+    const uid = '507f1f77bcf86cd799439011';
     const old = new Date(Date.now() - 8 * 86400000);
-    await c.insertMany([
-      { userId: uid, hotelId: 'h1', status: 'pending', isRead: false, createdAt: old, updatedAt: old },
-      { userId: uid, hotelId: 'h2', status: 'pending', isRead: false, createdAt: old, updatedAt: old },
+    await Alert.insertMany([
+      { userId: uid, hotelId: 'h1', type: 'price_change', title: '旧告警1', status: 'pending', isRead: false, sentAt: null, createdAt: old, updatedAt: old },
+      { userId: uid, hotelId: 'h2', type: 'price_change', title: '旧告警2', status: 'pending', isRead: false, sentAt: null, createdAt: old, updatedAt: old },
     ]);
     const count = await archiveExpiredAlerts({ days: 7 });
     assert.equal(count, 2);
-    const rows = await c.find({ userId: uid }).toArray();
+    const rows = await Alert.find({ userId: uid });
     rows.forEach((r) => {
       assert.equal(r.status, 'expired');
       assert.equal(r.isRead, true, '归档的告警应标已读（红点可消）');
@@ -63,13 +61,12 @@ describe('A2 归档同步已读', () => {
 
   it('新 pending 告警（<7 天）不受影响', async () => {
     const { archiveExpiredAlerts } = await import('../src/services/alertService.mjs');
-    const c = mongoose.connection.collection('alerts');
-    const uid = new (await import('mongodb')).ObjectId();
+    const uid = '507f1f77bcf86cd799439012';
     const fresh = new Date(Date.now() - 1 * 86400000);
-    await c.insertOne({ userId: uid, hotelId: 'h1', status: 'pending', isRead: false, createdAt: fresh, updatedAt: fresh });
+    await Alert.create({ userId: uid, hotelId: 'h1', type: 'price_change', title: '新告警', status: 'pending', isRead: false, createdAt: fresh, updatedAt: fresh });
     const count = await archiveExpiredAlerts({ days: 7 });
     assert.equal(count, 0);
-    const r = await c.findOne({ userId: uid });
+    const r = await Alert.findOne({ userId: uid });
     assert.equal(r.status, 'pending');
     assert.equal(r.isRead, false, '未归档的告警保持未读');
   });

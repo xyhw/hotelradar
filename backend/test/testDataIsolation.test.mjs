@@ -9,12 +9,15 @@ const read = (p) => readFileSync(new URL(p, import.meta.url), 'utf8');
 // 详见 docs/superpowers/specs/2026-09-26-test-data-pollution-cleanup-design.md
 
 describe('api smoke test isolation', () => {
-  test('api-smoke uses dedicated test database with dropDatabase', () => {
+  test('api-smoke uses dedicated test database with clean reset', () => {
     const src = read('../test/api-smoke.test.mjs');
     // 必须默认连独立测试库（hotelradar_test），绝不连生产库
     assert.ok(src.includes('hotelradar_test'), 'MONGODB_URI 默认必须是独立测试库 hotelradar_test');
     assert.ok(!src.includes("|| 'mongodb://127.0.0.1:27018/hotelradar'"), '不得回退生产库 URI');
-    assert.ok(src.includes('dropDatabase'), '测试前后必须 dropDatabase（幂等清场）');
+    assert.ok(
+      src.includes('resetAllTables') || src.includes('dropDatabase'),
+      '测试前后必须清空测试库（PG/Mongo 双驱动幂等清场）',
+    );
   });
 
   test('api-smoke plan test cleans up monitors and users it creates', () => {
