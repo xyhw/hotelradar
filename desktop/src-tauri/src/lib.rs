@@ -377,6 +377,10 @@ async fn open_ctrip_browser(app: tauri::AppHandle) -> Result<(), String> {
         let _ = window.show();
         let _ = window.set_focus();
         let _ = window.eval("try{window.dispatchEvent(new Event('hr-reset-panel'));}catch(e){}");
+        // 复用窗口时同样做一次首页“假未登录”校正（防止首次打开那一下 header 渲染成未登录）
+        let _ = window.eval(
+            "(function(){try{if(location.pathname!=='/')return;var t=(document.body&&document.body.innerText)||'';var head=t.slice(0,400);var looksGuest=/登录/.test(head)&&/注册/.test(head)&&!/尊敬的会员/.test(head);var isLogin=window.__NEXT_DATA__&&window.__NEXT_DATA__.props&&window.__NEXT_DATA__.props.pageProps&&window.__NEXT_DATA__.props.pageProps.isLogin;if(looksGuest&&isLogin===true&&sessionStorage.getItem('hr-hdr-fix')!=='1'){sessionStorage.setItem('hr-hdr-fix','1');location.reload();}else if(!looksGuest){sessionStorage.removeItem('hr-hdr-fix');}}catch(e){}})()",
+        );
         return Ok(());
     }
     // 在同步命令里创建 WebView 会让 Windows 的 WebView2 死锁（wry#583），
@@ -1703,6 +1707,27 @@ fn open_ctrip_window_impl(
                     }
                 };
                 let _ = window.set_title(title);
+                // 首页头部“假未登录”校正：携程首页在 WebView2 首次加载时偶发把 header 渲染成
+                // “登录/注册”（即使 cookie 有效、isLogin=true），之后不会自动纠正，用户会误以为掉登录。
+                // 这里在页面加载完成后检测：首页 + 头部出现“登录/注册” + isLogin 为真 → 自动 reload 一次
+                //（sessionStorage 标记防死循环，登录成功后清除）。
+                if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                    let _ = window.eval(
+                        "(function(){try{\
+                          if(!/^\\/?(#\\/?)?$/.test(location.hash) && location.pathname!=='/') return;\
+                          var t=(document.body&&document.body.innerText)||'';\
+                          var head=t.slice(0,400);\
+                          var looksGuest=/登录/.test(head)&&/注册/.test(head)&&!/尊敬的会员/.test(head);\
+                          var isLogin=window.__NEXT_DATA__&&window.__NEXT_DATA__.props&&window.__NEXT_DATA__.props.pageProps&&window.__NEXT_DATA__.props.pageProps.isLogin;\
+                          if(looksGuest && isLogin===true && sessionStorage.getItem('hr-hdr-fix')!=='1'){\
+                            sessionStorage.setItem('hr-hdr-fix','1');\
+                            location.reload();\
+                          } else if(!looksGuest){\
+                            sessionStorage.removeItem('hr-hdr-fix');\
+                          }\
+                        }catch(e){}})()",
+                    );
+                }
             })
             .on_new_window(move |url, _features| {
                 // 这个回调在导航过程中同步触发，在里面直接 navigate() 属于重入，
