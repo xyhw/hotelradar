@@ -872,15 +872,10 @@ fn ctrip_report_state(
                 *p = Some(true);
             }
             persist_ctrip_login_state(&app, true);
-        } else if on_detail_or_home && collect_status == "collecting" {
-            // 采集进行中：不动状态
-        } else if on_detail_or_home && login_known {
-            // 无采集结论时，仅用“能确定”的页面判定更新状态（不触发提示）
-            if let Ok(mut p) = st.last_logged_in.lock() {
-                *p = Some(logged_in);
-            }
-            persist_ctrip_login_state(&app, logged_in);
         }
+        // 说明：登录态“真相”只由采集结果(done_ok/need_login)驱动；页面文本/SSR 的 isLogin 仅作参考，
+        // 不再用它写入状态或触发任何用户提示（避免“页面渲染假象”被当成登录态结论）。
+        let _ = (logged_in, login_known);
     }
     Ok(())
 }
