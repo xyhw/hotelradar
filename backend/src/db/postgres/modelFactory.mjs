@@ -142,6 +142,19 @@ export function createModel(table, opts = {}) {
         configurable: true,
       });
     }
+    // 注入 deleteOne()：Mongoose 文档实例方法（业务里如 doc.deleteOne()），PG 纯对象需补齐。
+    if (!Object.prototype.hasOwnProperty.call(doc, 'deleteOne')) {
+      Object.defineProperty(doc, 'deleteOne', {
+        value: async function deleteOne() {
+          const id = this._id;
+          if (!id) return { deletedCount: 0 };
+          const r = await query(`DELETE FROM "${table}" WHERE "_id" = $1`, [id]);
+          return { deletedCount: r.rowCount || 0 };
+        },
+        enumerable: false,
+        configurable: true,
+      });
+    }
     if (!Object.keys(methods).length) return doc;
     for (const [name, fn] of Object.entries(methods)) {
       // 用 defineProperty 避免被序列化进 JSON 响应

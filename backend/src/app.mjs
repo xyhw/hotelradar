@@ -193,6 +193,13 @@ async function start() {
     if (DB_DRIVER === 'postgres') {
       // 首次启动自动建表；已存在则跳过（CREATE TABLE IF NOT EXISTS）
       await ensureSchema();
+      // PG 唯一索引同步：补齐 schema.sql 可能漏建的模型级唯一索引（与 Mongo syncIndexes 对应）
+      try {
+        const { syncPgIndexes } = await import('./db/postgres/syncIndexes.mjs');
+        await syncPgIndexes();
+      } catch (e) {
+        console.error('⚠️ PG 索引同步失败，继续启动:', e.message);
+      }
     }
 
     // MongoDB 专属：同步 schema 索引（PG 的索引在 schema.sql 里）
