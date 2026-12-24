@@ -49,8 +49,25 @@ if docker image inspect hotelradar-prod-app:latest >/dev/null 2>&1; then
   echo "[deploy] 已打回滚镜像标签 hotelradar-prod-app:pre-${PREV_SHA:0:7}-${TS}"
 fi
 
-echo "[deploy] 构建并重建容器（docker compose up -d --build）"
-docker compose up -d --build
+# 注意：`docker compose up -d --build` 在镜像已存在且 compose 配置未变时可能不重启容器
+# （表现为“代码更新了但进程还是旧的”）。这里显式记录镜像 ID，构建后强制 --force-recreate，
+# 并校验容器确实换成了新镜像。
+echo "[deploy] 记录部署前 app 镜像 ID"
+PREV_IMG="$(docker inspect -f '{{.Image}}' hotelradar-app-min 2>/dev/null || echo none)"
+echo "[deploy] 部署前镜像: $PREV_IMG"
+
+echo "[deploy] 构建镜像（docker compose build app）"
+docker compose build app
+
+echo "[deploy] 强制重建 app 容器（docker compose up -d --force-recreate --no-deps app）"
+docker compose up -d --force-recreate --no-deps app
+
+NEW_IMG="$(docker inspect -f '{{.Image}}' hotelradar-app-min 2>/dev/null || echo none)"
+echo "[deploy] 部署后镜像: $NEW_IMG"
+if [ "$PREV_IMG" = "$NEW_IMG" ]; then
+  echo "[deploy] ⚠ 警告：部署前后容器镜像 ID 相同，可能未真正更新（请检查 Dockerfile 缓存）"
+fi
+echo "[deploy] 容器启动时间: $(docker inspect -f '{{.State.StartedAt}}' hotelradar-app-min 2>/dev/null || echo unknown)"
 
 echo "[deploy] 等待 app 健康检查"
 for i in $(seq 1 30); do

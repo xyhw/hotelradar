@@ -5,6 +5,13 @@ services:
       dockerfile: Dockerfile.app
     container_name: hotelradar-app-min
     restart: unless-stopped
+    # 日志轮转：限制单文件大小与数量，避免磁盘被日志撑爆；保留较多历史便于排障。
+    # 由 ops/scripts/log-analyze.mjs 从 `docker logs` 读取分析。
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
     ports:
       - "3000:3000"
     volumes:
@@ -23,6 +30,8 @@ services:
       ENABLE_SCHEDULER: ${ENABLE_SCHEDULER:-true}
       # 云端携程采集已下线（改为桌面端本地采集）；置 true 可回滚
       CLOUD_CTRIP_ENABLED: ${CLOUD_CTRIP_ENABLED:-false}
+      # 只读错误分析接口 token（供运维/Codex 通过 /api/error-report 排查运行错误）；留空=关闭
+      ERROR_REPORT_TOKEN: ${ERROR_REPORT_TOKEN:-}
       # 桌面端固定 IP 访问，允许跨域；正式上 HTTPS 后收敛为具体域名
       CORS_ORIGIN: ${CORS_ORIGIN:-*}
       H5_BASE_URL: ${H5_BASE_URL:-http://113.44.133.77:3000}
@@ -58,6 +67,9 @@ services:
     image: postgres:16-alpine
     container_name: hotelradar-pg-min
     restart: unless-stopped
+    # 仅绑定本机回环，供本机经 SSH 隧道做后端测试使用；不对公网暴露（云安全组亦仅放行 22/3000）。
+    ports:
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_USER: hotelradar
       POSTGRES_PASSWORD: ${PG_PASSWORD:-change-me}

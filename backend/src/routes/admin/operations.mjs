@@ -15,6 +15,7 @@ import { opLog } from '../../middleware/logger.mjs';
 import { requirePermission } from '../../middleware/auth.mjs';
 import { grantCredits, normalizeCreditPoints } from '../../services/creditService.mjs';
 import { getSchedulerMetrics, runScheduledScrapeOnce } from '../../services/scheduler.mjs';
+import { analyzeErrors, getErrorBufferSize } from '../../utils/errorBuffer.mjs';
 import { calculateHotelDailyRequestStats, calculateProviderJobTypeStats, calculateScrapeLatencyStats, calculateTopFailingHotels, calculateWindowErrorCodeStats } from '../../services/scrapeStats.mjs';
 
 const PM2_LOG_FILES = {
@@ -657,6 +658,23 @@ export function createAdminOperationsRouter() {
     } catch (err) {
       next(err);
     }
+  });
+
+  // 错误日志分析：返回进程内错误缓冲的归类摘要（供运维/Codex 快速定位运行错误，无需登录服务器）。
+  // 参数：since=ISO时间; source=http|unhandledRejection|...; limit=聚类条数
+  router.get('/error-report', async (req, res, next) => {
+    try {
+      const since = req.query.since ? String(req.query.since) : null;
+      const source = req.query.source ? String(req.query.source) : null;
+      const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 200));
+      const report = analyzeErrors({ since, source, limit });
+      res.json({
+        ok: true,
+        bufferSize: getErrorBufferSize(),
+        generatedAt: new Date().toISOString(),
+        ...report,
+      });
+    } catch (err) { next(err); }
   });
 
   router.get('/service-logs', async (req, res, next) => {

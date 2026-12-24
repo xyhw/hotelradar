@@ -1,0 +1,10 @@
+feat(ops,backend): error-log analysis + deploy force-recreate + pg localhost port
+
+- deploy-remote.sh: 构建后 --force-recreate 强制重建 app 容器并校验镜像/启动时间（修复“git 更新了但容器没重启”）
+- 错误日志分析：
+  - backend 进程内错误环形缓冲 errorBuffer.mjs（errorHandler 5xx + 未捕获异常），
+    新增只读接口 /api/error-report（需 ERROR_REPORT_TOKEN，未配置则 404）
+  - ops/scripts/log-analyze.mjs：SSH 拉 docker logs 归类分析（[ERROR]/5xx/启动告警/失败关键词），支持 --since/--json/--http
+- docker-compose: pg 增加 127.0.0.1:5432 本机回环端口映射（供本机经 SSH 隧道跑 PG 测试，不暴露公网）；
+  app 增加 ERROR_REPORT_TOKEN 透传
+- ops/scripts/pg-tunnel.ps1：本机 15432->云端 pg 的 SSH 隧道（后端测试连 PG 用）

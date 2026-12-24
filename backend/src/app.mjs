@@ -27,6 +27,7 @@ import userCtripRoutes from './routes/ctrip.mjs';
 import desktopCtripRoutes from './routes/desktopCtrip.mjs';
 import { errorHandler } from './middleware/errorHandler.mjs';
 import { apiLimiter } from './middleware/rateLimiter.mjs';
+import { installProcessErrorHooks } from './utils/errorBuffer.mjs';
 import adminRoutes from './routes/admin.mjs';
 import { startScheduler } from './services/scheduler.mjs';
 import { startScrapeQueueConsumer } from './services/scrapeQueue.mjs';
@@ -34,6 +35,9 @@ import { startScrapeQueueConsumer } from './services/scrapeQueue.mjs';
 const app = express();
 const PORT = process.env.PORT || 3000;
 const ENABLE_SCHEDULER = String(process.env.ENABLE_SCHEDULER || '').toLowerCase() === 'true';
+
+// 进程级错误捕获（未处理 Promise/异常进错误缓冲，供 /api/admin/error-report 分析）
+installProcessErrorHooks();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -103,6 +107,28 @@ app.use('/api/aibot', aibotRoutes);
 app.use('/api/ctrip', userCtripRoutes);
 app.use('/api/desktop/ctrip', desktopCtripRoutes);
 app.use('/api/admin', adminRoutes);
+
+// 只读错误分析接口（供 Codex / 运维通过日志排查运行错误）：
+// 需在环境变量配置 ERROR_REPORT_TOKEN，并带 ?token= 或 Authorization: Bearer 访问；
+// 未配置 token 时该接口一律 404（默认关闭，避免暴露内部错误信息）。
+app.get('/api/error-report', async (req, res) => {
+  const expected = String(process.env.ERROR_REPORT_TOKEN || '').trim();
+  if (!expected) return res.status(404).json({ error: 'Not Found' });
+  const auth = String(req.headers.authorization || '');
+  const provided = String(req.query.token || '') || (auth.startsWith('Bearer ') ? auth.slice(7) : '');
+  if (provided !== expected) return res.status(401).json({ error: 'unauthorized' });
+  try {
+    const { analyzeErrors, getErrorBufferSize } = await import('./utils/errorBuffer.mjs');
+    const report = analyzeErrors({
+      since: req.query.since ? String(req.query.since) : null,
+      source: req.query.source ? String(req.query.source) : null,
+      limit: Math.min(500, Math.max(1, Number(req.query.limit) || 200)),
+    });
+    res.json({ ok: true, bufferSize: getErrorBufferSize(), generatedAt: new Date().toISOString(), ...report });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
 
 // 健康检查:版本号读取失败不阻断启动(仅用于展示)
 const APP_VERSION = (() => {
