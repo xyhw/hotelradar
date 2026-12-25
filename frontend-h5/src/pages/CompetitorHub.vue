@@ -38,9 +38,15 @@
 
         <!-- 暂无竞对时，在卡片内引导，不阻断主店切换 -->
         <div v-if="!hasCompetitors" class="no-comp-box">
-          <div class="no-comp-title">本店暂无默认对标酒店</div>
-          <div class="no-comp-desc">你可以点击右上角「管理竞对」从周边搜索或勾选加入竞争圈。</div>
-          <van-button size="small" type="primary" plain round :to="`/circle/manage?h=${encodeURIComponent(currentHotelId)}`">+ 添加竞对酒店</van-button>
+          <div class="no-comp-title">{{ hasConfiguredCompetitors ? '竞争圈已配置，等待采集数据' : '本店暂无默认对标酒店' }}</div>
+          <div class="no-comp-desc">
+            {{ hasConfiguredCompetitors
+              ? `已选 ${configuredCompetitors.length} 家对标酒店，首次采集完成后这里会展示价格与库存对比。`
+              : '你可以点击右上角「管理竞对」从周边搜索或勾选加入竞争圈。' }}
+          </div>
+          <van-button size="small" type="primary" plain round :to="`/circle/manage?h=${encodeURIComponent(currentHotelId)}`">
+            {{ hasConfiguredCompetitors ? '管理竞对' : '+ 添加竞对酒店' }}
+          </van-button>
         </div>
 
         <!-- 有竞对时渲染收益指标列表 -->
@@ -171,6 +177,10 @@ const currentHotel = computed(() => {
 const matrixRows = computed<CompareMatrixRow[]>(() => compareData.value?.matrix || [])
 const events = computed<CompetitorEvent[]>(() => (compareData.value?.events || []).slice(0, 20))
 const hasCompetitors = computed(() => matrixRows.value.some((r) => !r.isMine))
+const configuredCompetitors = computed(() => (
+  Array.isArray(currentHotel.value?.competitorHotels) ? currentHotel.value.competitorHotels : []
+))
+const hasConfiguredCompetitors = computed(() => configuredCompetitors.value.length > 0)
 
 // 本店今日起步价
 const myCurrentPrice = computed<number | null>(() => {

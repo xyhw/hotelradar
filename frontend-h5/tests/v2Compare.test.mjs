@@ -17,6 +17,8 @@ test('CompetitorHub renders matrix and events from compare API', () => {
   assert.ok(src.includes('CompetitorMatrix'), '应渲染矩阵组件')
   assert.ok(src.includes('CompetitorEvents'), '应渲染动态流组件')
   assert.ok(!src.includes('M2 上线'), '占位文案应移除')
+  assert.ok(src.includes('hasConfiguredCompetitors'), '已配置竞对但未采集时应区分空态文案')
+  assert.ok(src.includes('竞争圈已配置，等待采集数据'), '应提示等待首次采集而不是误称无对标酒店')
 })
 
 test('CompetitorDetail renders series, rooms and room compare', () => {
