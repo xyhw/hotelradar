@@ -232,6 +232,14 @@ describe('extractCtripHotelId', () => {
     assert.equal(extractCtripHotelId('https://hotels.ctrip.com/hotels/132615689.html?checkIn=2026-10-10'), '132615689');
   });
 
+  it('新版 /hotels/detail?hotelId= 详情页也提取 id，缺省或非数字返回空串', () => {
+    assert.equal(extractCtripHotelId('https://hotels.ctrip.com/hotels/detail?hotelId=132615689&checkIn=2026-10-10'), '132615689');
+    assert.equal(extractCtripHotelId('https://hotels.ctrip.com/hotels/detail/?hotelid=132615689'), '132615689');
+    assert.equal(extractCtripHotelId('https://hotels.ctrip.com/hotels/detail?hotelId=abc'), '');
+    assert.equal(extractCtripHotelId('https://hotels.ctrip.com/hotels/detail?checkIn=2026-10-10'), '');
+    assert.equal(extractCtripHotelId('https://hotels.ctrip.com/hotels/list?hotelId=132615689'), '');
+  });
+
   it('非酒店路径/非法 URL 返回空串', () => {
     assert.equal(extractCtripHotelId('https://hotels.ctrip.com/hotels/list?keyword=x'), '');
     assert.equal(extractCtripHotelId('not a url'), '');

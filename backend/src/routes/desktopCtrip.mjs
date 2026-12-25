@@ -68,7 +68,10 @@ export function createDesktopCtripRouter({ deps = {} } = {}) {
       if (error) return res.status(400).json({ error: '本地采集数据格式无效', details: error.details.map((item) => item.message) });
       if (payload.checkOut <= payload.checkIn) return res.status(400).json({ error: '离店日期必须晚于入住日期' });
       const detail = new URL(payload.detailUrl);
-      if (detail.hostname !== 'hotels.ctrip.com' || !new RegExp(`^/hotels?/${payload.hotelId}\\.html$`).test(detail.pathname)) {
+      const queryHotelId = detail.searchParams.get('hotelId') || detail.searchParams.get('hotelid') || '';
+      const isLegacyDetail = new RegExp(`^/hotels?/${payload.hotelId}\\.html$`).test(detail.pathname);
+      const isQueryDetail = /^\/hotels?\/detail\/?$/.test(detail.pathname) && queryHotelId === payload.hotelId;
+      if (detail.hostname !== 'hotels.ctrip.com' || (!isLegacyDetail && !isQueryDetail)) {
         return res.status(400).json({ error: '携程酒店详情地址与酒店 ID 不匹配' });
       }
       if (payload.roomList) {

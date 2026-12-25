@@ -37,6 +37,32 @@ test('accepts local room response and persists normalized snapshot', async () =>
   });
 });
 
+test('accepts new /hotels/detail?hotelId= detail URLs and rejects mismatched ids', async () => {
+  await withServer(createDesktopCtripRouter({ deps: deps() }), async (base) => {
+    const ok = await fetch(`${base}/api/desktop/ctrip/collect`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ...payload,
+        detailUrl: 'https://hotels.ctrip.com/hotels/detail?hotelId=123&checkIn=2026-12-15&checkOut=2026-12-16',
+      }),
+    });
+    assert.equal(ok.status, 201);
+    for (const detailUrl of [
+      'https://hotels.ctrip.com/hotels/detail?hotelId=456&checkIn=2026-12-15&checkOut=2026-12-16',
+      'https://hotels.ctrip.com/hotels/detail?checkIn=2026-12-15&checkOut=2026-12-16',
+      'https://hotels.ctrip.com/hotels/list?hotelId=123',
+    ]) {
+      const response = await fetch(`${base}/api/desktop/ctrip/collect`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ...payload, detailUrl }),
+      });
+      assert.equal(response.status, 400, detailUrl);
+    }
+  });
+});
+
 test('回写本店坐标：采集带 lat/lng 且本店坐标为空时写入 MonitorList', async () => {
   let updated = null;
   const injected = deps({

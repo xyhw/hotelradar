@@ -224,7 +224,7 @@ const CTRIP_SEARCH_BUTTON = '#search_button_global';
 const CTRIP_SUGGEST_SELECTOR = '.search_list_hotel';
 const SEARCH_WAIT_TIMEOUT_MS = 30_000;
 
-// 详情/联想 URL → providerHotelId（/hotels/{id}.html 与 /hotel/{id}.html 均兼容）
+// 详情/联想 URL → providerHotelId（/hotels/{id}.html、/hotel/{id}.html 与 /hotels/detail?hotelId={id} 均兼容）
 export function extractCtripHotelId(url) {
   let u;
   try {
@@ -233,7 +233,12 @@ export function extractCtripHotelId(url) {
     return '';
   }
   const m = u.pathname.match(/\/hotels?\/(\d+)/);
-  return m ? m[1] : '';
+  if (m) return m[1];
+  if (/^\/hotels?\/detail\/?$/i.test(u.pathname)) {
+    const queryId = u.searchParams.get('hotelId') || u.searchParams.get('hotelid') || '';
+    return /^\d+$/.test(queryId) ? queryId : '';
+  }
+  return '';
 }
 
 // district「河南-洛阳-洛邑古城/丽景门十字街」→ { province, city, landmark }

@@ -2,15 +2,15 @@
   <div class="page local-page">
     <div v-if="loginExpired" class="login-expired-card">
       <div class="expired-body">
-        <strong>携程登录已失效</strong>
-        <span>检测到当前账号的携程登录态已失效（携程侧会话过期），采不到价格。请重新登录携程后再采集。</span>
+        <strong>携程提示价格需登录</strong>
+        <span>请在携程浏览器里确认登录状态，登录后回到酒店详情页点击「采集当前酒店」。</span>
       </div>
-      <button class="expired-btn" type="button" :disabled="opening" @click="reloginCtrip">{{ opening ? '正在打开…' : '重新登录携程' }}</button>
+      <button class="expired-btn" type="button" :disabled="opening" @click="reloginCtrip">{{ opening ? '正在打开…' : '打开携程浏览器' }}</button>
       <button class="expired-close" type="button" @click="dismissLoginExpired">×</button>
     </div>
     <div v-if="notice" class="collect-notice">
       <span class="notice-icon">✓</span>
-      <div class="notice-body"><strong>采集成功</strong><span>{{ notice }}</span></div>
+      <div class="notice-body"><span>{{ notice }}</span></div>
       <button class="notice-close" type="button" @click="notice = ''">×</button>
     </div>
     <section class="local-hero">
@@ -184,8 +184,14 @@ async function reloginCtrip() {
   loginExpired.value = false
   await openBrowser()
 }
-function onLoginExpired(e: any) { loginExpired.value = true; showNotice((e && e.detail) || '携程登录已失效，请重新登录') }
-function onCollectNotice(e: any) { showNotice((e && e.detail) || '采集成功，已同步至 HotelRadar') }
+function onLoginExpired() {
+  notice.value = ''
+  loginExpired.value = true
+}
+function onCollectNotice(e: any) {
+  loginExpired.value = false
+  showNotice((e && e.detail) || '采集成功，已同步至 HotelRadar')
+}
 
 async function showDetail(id: string) {
   try {
@@ -315,7 +321,7 @@ onMounted(() => {
     const pendingNotice = sessionStorage.getItem('hr-collect-notice')
     if (pendingNotice) { showNotice(pendingNotice); sessionStorage.removeItem('hr-collect-notice') }
     const pendingExpired = sessionStorage.getItem('hr-ctrip-login-expired')
-    if (pendingExpired) { loginExpired.value = true; sessionStorage.removeItem('hr-ctrip-login-expired') }
+    if (pendingExpired) { onLoginExpired(); sessionStorage.removeItem('hr-ctrip-login-expired') }
   } catch {}
   window.addEventListener('hr-collect-notice', onCollectNotice as any)
   window.addEventListener('hr-ctrip-login-expired', onLoginExpired as any)

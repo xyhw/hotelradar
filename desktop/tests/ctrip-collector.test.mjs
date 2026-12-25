@@ -17,9 +17,15 @@ function createElementStub() {
   }
 }
 
-function createHarness({ dateLabels = [], roomBody = '', href = 'https://hotels.ctrip.com/hotels/88524337.html?checkIn=2026-12-16&checkOut=2026-12-17', waitMs = 20 } = {}) {
+function createHarness({ dateLabels = [], roomBody = '', href = 'https://hotels.ctrip.com/hotels/88524337.html?checkIn=2026-12-16&checkOut=2026-12-17', waitMs = 20, storage = new Map(), pageText = '酒店详情' } = {}) {
   const elements = new Map()
-  const body = { innerText: '酒店详情', appendChild(element) { elements.set(element.id, element); return element } }
+  const timers = []
+  const listeners = {}
+  const body = {
+    pageText,
+    get innerText() { return this.pageText + (elements.get('hr-collector-panel')?.innerText || '') },
+    appendChild(element) { elements.set(element.id, element); return element },
+  }
   const document = {
     body,
     head: body,
@@ -32,10 +38,12 @@ function createHarness({ dateLabels = [], roomBody = '', href = 'https://hotels.
       return null
     },
     querySelectorAll: () => dateLabels.map((textContent) => ({ children: [], textContent })),
-    getElementById: (id) => elements.get(id) || null,
+    getElementById: (id) => elements.get(id) || elements.get('hr-collector-panel')?.children.find(child => child.id === id) || null,
     createElement: () => createElementStub(),
   }
-  const location = { href, hostname: 'hotels.ctrip.com', pathname: '/hotels/88524337.html' }
+  const location = new URL(href)
+  let reloads = 0
+  location.reload = () => { reloads++ }
   const invocations = []
   const originalFetch = async (url) => {
     const text = typeof url === 'string' && /getHotelRoomListInland/.test(url) ? roomBody : ''
@@ -46,7 +54,7 @@ function createHarness({ dateLabels = [], roomBody = '', href = 'https://hotels.
     __hrNoTimers: true,
     fetch: originalFetch,
     scrollBy() {},
-    addEventListener() {},
+    addEventListener(type, listener) { listeners[type] = listener },
     __TAURI_INTERNALS__: { invoke: async (...args) => { invocations.push(args); return { status: 'synced', message: '采集成功，已同步至 HotelRadar' } } },
   }
   const context = {
@@ -57,7 +65,11 @@ function createHarness({ dateLabels = [], roomBody = '', href = 'https://hotels.
     XMLHttpRequest: class { open() {} send() {} },
     setInterval: () => 0,
     clearInterval: () => {},
-    setTimeout,
+    sessionStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) },
+    setTimeout: (callback, delay) => {
+      if (delay < 1000) return setTimeout(callback, delay)
+      timers.push(callback)
+    },
     clearTimeout,
   }
   runInNewContext(script, context)
@@ -65,13 +77,60 @@ function createHarness({ dateLabels = [], roomBody = '', href = 'https://hotels.
   const findById = (id) => panel.children.find((child) => child.id === id)
   const status = findById('hr-collector-status')
   const button = findById('hr-collector-button')
-  return { window, status, button, invocations }
+  return { window, document, status, button, invocations, panel, listeners, checkPage() { timers.splice(0).forEach(callback => callback()); return reloads } }
 }
+
+test('空白首页仅自动重试一次，仍空白时可手动刷新，恢复后清除重试标记', () => {
+  const options = { href: 'https://hotels.ctrip.com/', storage: new Map(), pageText: '' }
+  const first = createHarness(options)
+  first.panel.innerText = 'HotelRadar 本地采集' + '操作提示'.repeat(20)
+  first.listeners.error({ target: { tagName: 'SCRIPT' } })
+  first.listeners.unhandledrejection({ reason: { name: 'ChunkLoadError' } })
+  assert.equal(first.checkPage(), 1)
+  const { render } = first.invocations[0][1].state
+  assert.deepEqual({ ...render }, { blank: true, retry: true, scriptErrors: 1, chunkError: true })
+  const second = createHarness(options)
+  assert.equal(second.checkPage(), 0)
+  const retry = second.panel.children.find(child => child.textContent.includes('重新加载'))
+  assert.ok(retry)
+  retry.onclick()
+  assert.equal(second.checkPage(), 1)
+  const ready = createHarness({ ...options, pageText: '酒店预订 国内酒店 搜索 入住时间 离店时间'.repeat(5) })
+  assert.equal(ready.checkPage(), 0)
+  assert.equal(options.storage.size, 0)
+})
+
+test('加载占位和隐藏控件不妨碍恢复，慢加载恢复后旧按钮不再刷新', () => {
+  const options = { storage: new Map(), pageText: '加载中…' }
+  const first = createHarness(options)
+  first.document.querySelector = () => ({ offsetWidth: 0, offsetHeight: 0 })
+  assert.equal(first.checkPage(), 1)
+  const next = createHarness(options)
+  assert.equal(next.checkPage(), 0)
+  const retry = next.panel.children.find(child => child.textContent.includes('重新加载'))
+  next.document.body.pageText = '携程酒店 已显示'
+  retry.onclick()
+  assert.equal(next.checkPage(), 0)
+  assert.equal(options.storage.size, 0)
+})
+
+test('不刷新登录页、含搜索正文的主页、正在采集的详情页', () => {
+  const login = createHarness({ href: 'https://passport.ctrip.com/user/login', pageText: '' })
+  assert.equal(login.checkPage(), 0)
+  const home = createHarness({ href: 'https://hotels.ctrip.com/', pageText: '搜索' })
+  assert.equal(home.checkPage(), 0)
+  const detail = createHarness({ pageText: '' })
+  detail.button.dataset.busy = '1'
+  assert.equal(detail.checkPage(), 0)
+  const form = createHarness({ pageText: '' })
+  form.document.querySelectorAll = () => [{ offsetWidth: 200, offsetHeight: 30 }]
+  assert.equal(form.checkPage(), 0)
+})
 
 const ROOM_BODY = JSON.stringify({ data: { hotelBasicInfo: { name: '维也纳国际酒店' }, saleRoomMap: { s1: { physicalRoomId: 'p1', priceInfo: { price: 202 } } }, physicRoomMap: { p1: { id: 'p1', name: '高级景观大床房' } } } })
 
 test('missing room data reports a retryable error on the button and re-enables it', async () => {
-  const { button, status, invocations } = createHarness()
+  const { button, status, invocations, window } = createHarness()
   awaiting: {
     await button.onclick()
   }
@@ -79,6 +138,34 @@ test('missing room data reports a retryable error on the button and re-enables i
   assert.equal(button.disabled, false)
   assert.match(button.textContent, /点击重试/)
   assert.equal(invocations.length, 0)
+  assert.equal(window.__hrCollectStatus, 'failed')
+})
+
+test('仅明确要求登录才提示登录，售罄和无价格不误报，不上传零价', async () => {
+  for (const [bookingStatusInfo, expected] of [[{ buttonText: '登录查看' }, 'need_login'], [{ isFullRoom: true }, 'failed'], [{}, 'failed']]) {
+    const roomBody = JSON.stringify({ data: { saleRoomMap: { room: { bookingStatusInfo } } } })
+    const { button, window, invocations, document } = createHarness({ roomBody, href: 'https://hotels.ctrip.com/hotels/88524337.html' })
+    document.querySelector = () => null
+    await window.fetch(ROOM_URL, {})
+    await button.onclick()
+    assert.equal(window.__hrCollectStatus, expected)
+    assert.equal(invocations.length, 0)
+  }
+})
+
+test('旧任务的失败不能成为新一轮的采集结论，同一轮不重复触发', async () => {
+  const { window, invocations } = createHarness()
+  const auto = window.__hrCtripAuto
+  await auto.startAttempt(101)
+  auto.report()
+  assert.equal(invocations.at(-1)[1].state.collectStatus, 'failed')
+  const pending = auto.startAttempt(102)
+  auto.report()
+  assert.equal(invocations.at(-1)[1].state.attempt, 102)
+  assert.equal(invocations.at(-1)[1].state.collectStatus, 'collecting')
+  await pending
+  auto.startAttempt(102)
+  assert.equal(window.__hrCollectStatus, 'failed')
 })
 
 test('captured room-list network response is submitted and button shows success', async () => {
@@ -150,4 +237,49 @@ test('未加店时（HOTEL_NOT_MONITORED）展示“加入我的酒店并采集�
   assert.ok(invocations.some((a) => a[0] === 'add_ctrip_hotel_to_monitor'), '应调用 add_ctrip_hotel_to_monitor')
   assert.ok(invocations.some((a) => a[0] === 'collect_ctrip_current_hotel' && a[1].payload.hotelId === '88524337'), '应重新采集同一酒店')
   assert.equal(collectCalls, 2)
+})
+
+test('新版 /hotels/detail?hotelId= 详情页可识别、上报并采集，日期取自 URL', async () => {
+  const href = 'https://hotels.ctrip.com/hotels/detail?hotelId=88524337&checkIn=2026-12-16&checkOut=2026-12-17&adult=2'
+  const { button, window, invocations } = createHarness({ href, roomBody: ROOM_BODY })
+  window.__hrCtripAuto.report()
+  const reported = invocations.at(-1)
+  assert.equal(reported[0], 'ctrip_report_state')
+  assert.equal(reported[1].state.onDetail, true)
+
+  await window.fetch(ROOM_URL, {})
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  await button.onclick()
+  assert.equal(invocations.at(-1)[0], 'collect_ctrip_current_hotel')
+  assert.equal(invocations.at(-1)[1].payload.hotelId, '88524337')
+  assert.equal(invocations.at(-1)[1].payload.detailUrl, href)
+  assert.equal(invocations.at(-1)[1].payload.checkIn, '2026-12-16')
+  assert.equal(invocations.at(-1)[1].payload.checkOut, '2026-12-17')
+})
+
+test('新版详情页空白时自动重试一次，且不同酒店的重试标记互不影响', () => {
+  const a = 'https://hotels.ctrip.com/hotels/detail?hotelId=88524337&checkIn=2026-12-16&checkOut=2026-12-17'
+  const b = 'https://hotels.ctrip.com/hotels/detail?hotelId=12345678&checkIn=2026-12-16&checkOut=2026-12-17'
+  const storage = new Map()
+  const first = createHarness({ href: a, storage, pageText: '' })
+  assert.equal(first.checkPage(), 1)
+  const second = createHarness({ href: a, storage, pageText: '' })
+  assert.equal(second.checkPage(), 0)
+  const other = createHarness({ href: b, storage, pageText: '' })
+  assert.equal(other.checkPage(), 1)
+})
+
+test('缺少或非法 hotelId 的新版路径不当作详情页', async () => {
+  for (const href of [
+    'https://hotels.ctrip.com/hotels/detail',
+    'https://hotels.ctrip.com/hotels/detail?hotelId=abc',
+    'https://hotels.ctrip.com/hotels/list?hotelId=88524337',
+  ]) {
+    const { button, status, window, invocations } = createHarness({ href, roomBody: ROOM_BODY })
+    window.__hrCtripAuto.report()
+    assert.equal(invocations.at(-1)[1].state.onDetail, false, href)
+    await button.onclick()
+    assert.match(status.textContent, /请先打开携程酒店详情页/)
+    assert.equal(invocations.some((args) => args[0] === 'collect_ctrip_current_hotel'), false, href)
+  }
 })

@@ -5,6 +5,7 @@
   let latestAt = 0;
   let observedHotelUrl = '';
   let collecting = false;
+  let attempt = null;
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -90,14 +91,27 @@
     };
   }
 
-  function readHotel() {
-    const match = location.pathname.match(/\/hotels?\/(\d+)\.html/) || location.pathname.match(/\/hotels?\/(\d+)/);
-    let queryHotelId = '';
+  function queryHotelId() {
     try {
       const params = new URL(location.href).searchParams;
-      queryHotelId = params.get('hotelId') || params.get('hotelid') || '';
-    } catch {}
-    const id = match?.[1] || queryHotelId;
+      const raw = params.get('hotelId') || params.get('hotelid') || '';
+      return /^\d+$/.test(raw) ? raw : '';
+    } catch { return ''; }
+  }
+
+  function isQueryDetailPath(pathname = location.pathname) {
+    return /^\/hotels?\/detail\/?$/i.test(String(pathname || ''));
+  }
+
+  function isDetailPath(pathname = location.pathname) {
+    const path = String(pathname || '');
+    if (/\/hotels?\/(\d+)/.test(path)) return true;
+    return isQueryDetailPath(path) && Boolean(queryHotelId());
+  }
+
+  function readHotel() {
+    const match = location.pathname.match(/\/hotels?\/(\d+)\.html/) || location.pathname.match(/\/hotels?\/(\d+)/);
+    const id = match?.[1] || (isQueryDetailPath() ? queryHotelId() : '');
     if (!id) return null;
     const capturedName = latest?.hotelBasicInfo?.name || latest?.data?.hotelBasicInfo?.name;
     const titleName = (document.title || '').replace(/预订.*$/, '').trim();
@@ -326,30 +340,31 @@
           track.style.display = 'none';
           status.textContent = '未读取到房价数据，请向下滚动页面，待房型列表出现后重试';
           setResult(false, '未读到房价 · 点击重试');
-          try { window.__hrCollectStatus = 'need_login'; } catch {}
+          window.__hrCollectStatus = 'failed';
           return;
         }
         setProgress(75, '已读取房态，正在解析房型…');
         button.textContent = '正在解析房型…';
+        const normalizedRooms = normalizeRooms(latest);
+        const hasPositivePrice = (normalizedRooms || []).some((r) => (r.rates || []).some((rt) => Number(rt.price) > 0));
+        if (!normalizedRooms.length || !hasPositivePrice) {
+          track.style.display = 'none';
+          const sales = latest?.data?.saleRoomMap || latest?.saleRoomMap || {};
+          const requiresLogin = Object.values(sales).some(room => /登录/.test(room?.bookingStatusInfo?.buttonText || ''));
+          status.textContent = requiresLogin ? '价格需登录，请登录后点采集' : '未读取到可用房价，请确认入住日期和房型是否可订后重试';
+          setResult(false, requiresLogin ? '需登录携程 · 登录后点采集' : '暂无可用房价 · 点击重试');
+          window.__hrCollectStatus = requiresLogin ? 'need_login' : 'failed';
+          return;
+        }
         const { checkIn, checkOut } = readStayDates() || {};
         if (!checkIn || !checkOut || checkOut <= checkIn) {
           track.style.display = 'none';
           status.textContent = '无法读取携程页面的入住或离店日期，请刷新详情页后重试';
           setResult(false, '日期读取失败 · 点击重试');
+          window.__hrCollectStatus = 'failed';
           return;
         }
         const hotel = readHotel() || currentHotel;
-        const normalizedRooms = normalizeRooms(latest);
-        // 未登录/价格隐藏时，携程不渲染房型或所有价格均为 0：此时绝不能把“0 价房型”当有效数据上传。
-        // 明确判定为“需登录”，留在详情页提示用户，等登录后再采。
-        const hasPositivePrice = (normalizedRooms || []).some((r) => (r.rates || []).some((rt) => Number(rt.price) > 0));
-        if (!normalizedRooms.length || !hasPositivePrice) {
-          track.style.display = 'none';
-          status.textContent = '价格需登录才能读取：请在右上角登录携程后，再点本按钮采集';
-          setResult(false, '需登录携程 · 登录后点采集');
-          try { window.__hrCollectStatus = 'need_login'; } catch {}
-          return;
-        }
         // 读取本店坐标（详情页内嵌 __NEXT_DATA__.props.pageProps.hotelDetailResponse.hotelPositionInfo），
         // 随采集上报，后端回写 MonitorList.lat/lng，供竞争圈 geo 候选生成使用。
         let lat = null; let lng = null;
@@ -438,6 +453,7 @@
         setResult(false, '采集失败 · 点击重试');
         try { window.__hrCollectStatus = 'failed'; } catch {}
       } finally {
+        window.__hrAutoCollect = 0;
         clearTimeout(watchdog);
       }
     };
@@ -445,6 +461,12 @@
     // 供桌面端 Rust 调度器直接调用（不依赖按钮是否被点击/禁用），确保自动采集一定能触发
     window.__hrCtripAuto = window.__hrCtripAuto || {};
     window.__hrCtripAuto.collectNow = doCollect;
+    window.__hrCtripAuto.startAttempt = next => {
+      if (attempt === next || button.dataset.busy === '1' || !readHotel()) return;
+      attempt = next;
+      window.__hrAutoCollect = 1;
+      return doCollect();
+    };
     // 若调度器在面板就绪前就下发了“自动采集”请求，这里补执行
     if (window.__hrCtripAuto.pendingCollect) {
       window.__hrCtripAuto.pendingCollect = false;
@@ -518,34 +540,71 @@
   try { patchXhr(); } catch {}
   try { ensureNavProgress(); } catch {}
   try { ensurePanel(); } catch {}
-  // 空白详情页兜底：WebView2 首次打开详情页偶发“只下了 HTML、React 没渲染”（正文近空、整页发灰）。
-  // 检测到详情页主体为空时自动重载一次（每个 URL 仅兜底一次，避免死循环）；渲染成功后清除标记。
   (function () {
-    try {
-      if (!/\/hotels?\/\d+/.test(location.pathname)) return;
-      const key = 'hr-blank-reload:' + location.pathname;
-      const bodyTextWithoutPanel = () => {
-        const t = (document.body && document.body.innerText) || '';
-        // 去掉我们注入的采集面板文案，只衡量携程真实主体内容
-        return t.replace(/HotelRadar 本地采集[\s\S]*?采集当前酒店/m, '').trim();
+    if (location.hostname !== 'hotels.ctrip.com' || window.top !== window.self) return;
+    const path = location.pathname;
+    const detail = isDetailPath(path);
+    if (!detail && path !== '/') return;
+    const key = 'hr-blank-reload:' + path + (isQueryDetailPath(path) ? '?' + queryHotelId() : '');
+    let scriptErrors = 0;
+    let chunkError = false;
+    window.addEventListener('error', event => {
+      if (event.target?.tagName === 'SCRIPT') scriptErrors++;
+      if (/ChunkLoadError|Loading chunk/.test(event.message)) chunkError = true;
+    }, true);
+    window.addEventListener('unhandledrejection', event => {
+      if (event.reason?.name === 'ChunkLoadError') chunkError = true;
+    });
+    const isBlank = () => {
+      const panel = document.getElementById('hr-collector-panel');
+      const text = (document.body.innerText || '')
+        .replace(panel?.innerText || '', '')
+        .replace(document.getElementById('hr-loading-pill')?.innerText || '', '').trim();
+      if (text && !/^(?:正在)?加载中[.…。]*$/.test(text)) return false;
+      return !Array.from(document.querySelectorAll('input:not([type=hidden]),textarea,iframe'))
+        .some(control => control.offsetWidth > 1 && control.offsetHeight > 1 &&
+          (typeof getComputedStyle !== 'function' || getComputedStyle(control).visibility !== 'hidden'));
+    };
+    const busy = () => collecting || document.getElementById('hr-collector-button')?.dataset.busy === '1';
+    const checkPage = () => {
+      if (location.pathname !== path || !document.body) return;
+      const panel = document.getElementById('hr-collector-panel');
+      const blank = isBlank();
+      let retry = false;
+      try {
+        if (!blank) sessionStorage.removeItem(key);
+        else if (!busy() && sessionStorage.getItem(key) !== '1') {
+          sessionStorage.setItem(key, '1');
+          retry = true;
+        }
+      } catch {}
+      reportState({ blank, retry, scriptErrors, chunkError });
+      if (retry) return location.reload();
+      if (!blank || !panel || busy()) return;
+      const refresh = document.createElement('button');
+      refresh.textContent = '携程页面未显示 · 重新加载';
+      refresh.style.cssText = 'width:100%;padding:10px;margin-top:10px;color:#0f5ead;cursor:pointer';
+      const canReload = () => {
+        const samePage = location.pathname === path && panel.isConnected !== false;
+        if (samePage && !busy() && isBlank()) return true;
+        if (samePage && !isBlank()) {
+          try { sessionStorage.removeItem(key); } catch {}
+        }
+        clearInterval(watcher);
+        refresh.remove();
+        return false;
       };
-      setTimeout(() => {
-        try {
-          const real = bodyTextWithoutPanel();
-          if (real.length < 30 && sessionStorage.getItem(key) !== '1') {
-            sessionStorage.setItem(key, '1');
-            location.reload();
-          } else if (real.length >= 30) {
-            sessionStorage.removeItem(key);
-          }
-        } catch {}
-      }, 7000);
-    } catch {}
+      const watcher = setInterval(canReload, 2000);
+      refresh.onclick = () => { if (canReload()) location.reload(); };
+      panel.appendChild(refresh);
+    };
+    setTimeout(checkPage, 7000);
   })();
   // 每次页面加载都把采集面板恢复到初始状态（隐藏的窗口重开时残留旧的“成功/倒计时”）；
   // 同时把“关闭”行为改成隐藏窗口，避免销毁 WebView2 导致重开卡死。
   (function () {
     const resetPanel = () => {
+      if (collecting || attempt !== null) return;
       // 新页面/重开窗口：重置采集状态，避免上一轮 need_login/failed 残留导致立即失败
       try { window.__hrCollectStatus = 'idle'; } catch {}
       const status = document.getElementById('hr-collector-status');
@@ -597,13 +656,13 @@
     } catch { return false; }
   };
   // 上报当前页面状态给 Rust（Rust 的 eval 读不回值，只能由页面主动上报）
-  function reportState() {
+  function reportState(render) {
     try {
       const invoke = window.__TAURI_INTERNALS__?.invoke;
       if (!invoke) return;
       const host = location.hostname || '';
       const onCtrip = host.endsWith('ctrip.com');
-      const onDetail = /\/hotels?\/\d+/.test(location.pathname);
+      const onDetail = isDetailPath();
       // 登录态判定：只用携程 SSR 的 isLogin（布尔才采用）。首页通常有；详情页常缺失 →
       // 此时 loginKnown=false（“未知”），Rust 侧不会据此判失效，避免误报。
       // 真正是否失效，交给“采集结论 need_login”这个真实信号。
@@ -615,6 +674,8 @@
       } catch {}
       const btn = document.getElementById('hr-collector-button');
       invoke('ctrip_report_state', { state: {
+        render,
+        attempt,
         url: location.href,
         onCtrip,
         onDetail,

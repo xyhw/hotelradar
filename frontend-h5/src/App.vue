@@ -44,17 +44,23 @@ onMounted(async () => {
     const { listen } = await import('@tauri-apps/api/event')
     unlistenCollected = await listen('hotelradar-collected', (event: any) => {
       const msg = event?.payload?.message || '采集成功，已同步至 HotelRadar'
-      try { sessionStorage.setItem('hr-collect-notice', msg) } catch {}
       if (router.currentRoute.value.path !== '/ctrip-local') {
+        try {
+          sessionStorage.removeItem('hr-ctrip-login-expired')
+          sessionStorage.setItem('hr-collect-notice', msg)
+        } catch {}
         router.replace('/ctrip-local')
       } else {
         window.dispatchEvent(new CustomEvent('hr-collect-notice', { detail: msg }))
       }
     })
     unlistenLoginExpired = await listen('hotelradar-ctrip-login-expired', (event: any) => {
-      const msg = event?.payload?.message || '携程登录已失效，请重新登录携程后再采集'
-      try { sessionStorage.setItem('hr-ctrip-login-expired', msg) } catch {}
+      const msg = event?.payload?.message || '携程提示价格需登录，请登录后再采集'
       if (router.currentRoute.value.path !== '/ctrip-local') {
+        try {
+          sessionStorage.removeItem('hr-collect-notice')
+          sessionStorage.setItem('hr-ctrip-login-expired', msg)
+        } catch {}
         router.replace('/ctrip-local')
       } else {
         window.dispatchEvent(new CustomEvent('hr-ctrip-login-expired', { detail: msg }))

@@ -475,10 +475,12 @@ async fn open_ctrip_detail(
     }
     let parsed: tauri::Url = url.parse().map_err(|_| "酒店地址无效")?;
     let ok_host = parsed.host_str() == Some("hotels.ctrip.com");
-    let ok_path = regex_is_hotel_path(parsed.path());
+    let ok_path = regex_is_hotel_path(parsed.path())
+        || (ctrip_detail_query_path(parsed.path()) && ctrip_query_hotel_id(&parsed).is_some());
     if !ok_host || !ok_path {
         return Err(
-            "仅支持携程酒店详情页地址（https://hotels.ctrip.com/hotels/<ID>.html）".to_string(),
+            "仅支持携程酒店详情页地址（https://hotels.ctrip.com/hotels/<ID>.html 或 /hotels/detail?hotelId=<ID>）"
+                .to_string(),
         );
     }
     let app2 = app.clone();
@@ -668,11 +670,9 @@ async fn collect_ctrip_current_hotel(
     if payload.hotel_id.is_empty() || payload.hotel_name.is_empty() {
         return Err("无法识别当前酒店".to_string());
     }
-    let expected_path = format!("/hotels/{}.html", payload.hotel_id);
-    let legacy_path = format!("/hotel/{}.html", payload.hotel_id);
-    if current_url.host_str() != Some("hotels.ctrip.com")
-        || (current_url.path() != expected_path && current_url.path() != legacy_path)
-    {
+    // 详情页校验同时支持旧版 /hotels/{id}.html 与新版 /hotels/detail?hotelId={id}，
+    // 并要求从 URL 解析出的酒店 ID 与本次采集载荷一致，防止串店。
+    if !ctrip_url_matches_hotel(&current_url, &payload.hotel_id) {
         return Err("请先打开携程酒店详情页".to_string());
     }
     let payload_detail: tauri::Url = payload.detail_url.parse().map_err(|_| "酒店地址无效")?;
@@ -883,7 +883,6 @@ async fn add_ctrip_hotel_to_monitor(
     Ok(serde_json::json!({ "ok": true, "item": value.get("item").cloned().unwrap_or(serde_json::Value::Null) }))
 }
 
-// 采集面板在向用户展示“采集成功”倒计时结束后调用：回主界面并关闭携程窗口
 #[tauri::command]
 fn ctrip_report_state(
     app: tauri::AppHandle,
@@ -892,6 +891,14 @@ fn ctrip_report_state(
 ) -> Result<(), String> {
     if caller.label() != "ctrip-browser" {
         return Ok(());
+    }
+    if let Some(render) = state.get("render").and_then(|value| value.as_object()) {
+        let flag = |key: &str| render.get(key).and_then(|value| value.as_bool()).unwrap_or(false);
+        let errors = render.get("scriptErrors").and_then(|value| value.as_u64()).unwrap_or(0);
+        logging::info(&format!(
+            "[ctrip] render detail={} blank={} retry={} script_errors={errors} chunk_error={}",
+            state["onDetail"] == true, flag("blank"), flag("retry"), flag("chunkError")
+        ));
     }
     if let Some(st) = app.try_state::<CollectorState>() {
         if let Ok(mut s) = st.ctrip_state.lock() {
@@ -929,7 +936,7 @@ fn ctrip_report_state(
                 let _ = app.emit_to(
                     "main",
                     "hotelradar-ctrip-login-expired",
-                    serde_json::json!({ "message": "携程登录已失效，请重新登录携程后再采集" }),
+                    serde_json::json!({ "message": "携程提示价格需登录，请登录后再采集" }),
                 );
                 logging::warn("[ctrip] 采集提示需要登录墙(need_login)，已提醒用户重新登录");
             }
@@ -1359,7 +1366,43 @@ fn outbox_retry_failed(app: tauri::AppHandle, caller: tauri::WebviewWindow) -> R
     Ok(changed)
 }
 
-// 只接管酒店详情页的新窗口请求：/hotels/{id}.html、/hotel/{id}.html（含 m. 站点与 trip.com 国际站）。
+// 新版携程详情页路径：/hotels/detail 或 /hotel/detail（允许尾部斜杠），酒店 ID 在查询参数 hotelId 中。
+fn ctrip_detail_query_path(path: &str) -> bool {
+    let p = path.trim_end_matches('/');
+    p.eq_ignore_ascii_case("/hotels/detail") || p.eq_ignore_ascii_case("/hotel/detail")
+}
+
+// 从查询参数读取纯数字酒店 ID（兼容 hotelId / hotelid 大小写）。
+fn ctrip_query_hotel_id(url: &tauri::Url) -> Option<String> {
+    url.query_pairs()
+        .find(|(key, _)| key.eq_ignore_ascii_case("hotelid"))
+        .map(|(_, value)| value.into_owned())
+        .filter(|value| !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()))
+}
+
+// 从 URL 提取酒店详情页 ID，兼容旧版 /hotels/<ID>.html 与新版 /hotels/detail?hotelId=<ID>。
+fn ctrip_detail_id(url: &tauri::Url) -> Option<String> {
+    let path = url.path();
+    let name = path.rsplit('/').next().unwrap_or("");
+    if let Some(id) = name.strip_suffix(".html") {
+        let is_detail = path.contains("/hotels/") || path.contains("/hotel/");
+        if is_detail && !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) {
+            return Some(id.to_string());
+        }
+    }
+    if ctrip_detail_query_path(path) {
+        return ctrip_query_hotel_id(url);
+    }
+    None
+}
+
+// 采集落库只接受 hotels.ctrip.com 的酒店详情页，且 URL 中的酒店 ID 必须与采集载荷一致。
+fn ctrip_url_matches_hotel(url: &tauri::Url, hotel_id: &str) -> bool {
+    url.host_str() == Some("hotels.ctrip.com") && ctrip_detail_id(url).as_deref() == Some(hotel_id)
+}
+
+// 只接管酒店详情页的新窗口请求：旧版 /hotels/{id}.html、/hotel/{id}.html，
+// 以及新版 /hotels/detail?hotelId={id}（携程首页“看过的酒店”/推荐卡片走这种地址，含 m. 站点与 trip.com 国际站）。
 // 支付、地图、客服等弹窗不在白名单内，直接丢弃。
 fn ctrip_detail_target(url: &tauri::Url) -> Option<tauri::Url> {
     let host = url.host_str()?.to_ascii_lowercase();
@@ -1368,13 +1411,7 @@ fn ctrip_detail_target(url: &tauri::Url) -> Option<tauri::Url> {
     if !is_ctrip && !is_trip {
         return None;
     }
-    let path = url.path();
-    let name = path.rsplit('/').next().unwrap_or("");
-    let id = name.strip_suffix(".html")?;
-    let is_detail = path.contains("/hotels/") || path.contains("/hotel/");
-    if !is_detail || id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
+    ctrip_detail_id(url)?;
     Some(url.clone())
 }
 
@@ -1442,6 +1479,7 @@ fn ensure_ctrip_window_on(
 ) -> Result<tauri::WebviewWindow, String> {
     let target: tauri::Url = detail_url.parse().map_err(|_| "酒店地址无效")?;
     let desired_path = target.path().to_string();
+    let desired_id = ctrip_detail_id(&target);
     // 校验窗口归属：切换账号后若旧窗口属于别的账号，先销毁，确保用当前账号 profile 重建。
     if let Some(uid) = read_upload_settings(app).and_then(|s| s.user_id).and_then(|u| sanitize_user_id(&u)) {
         let _ = ensure_ctrip_window_owner(app, &uid);
@@ -1460,7 +1498,13 @@ fn ensure_ctrip_window_on(
             .as_ref()
             .map(|u| u.path().to_string())
             .unwrap_or_default();
-        if cur_path == desired_path {
+        let cur_id = cur.as_ref().and_then(ctrip_detail_id);
+        // 详情页优先比较酒店 ID：同一路径切换不同 hotelId、或携程重定向到旧版地址时不误判、不重复导航。
+        let at_target = match desired_id.as_deref() {
+            Some(desired) => cur_id.as_deref() == Some(desired),
+            None => cur_path == desired_path,
+        };
+        if at_target {
             return Ok(win);
         }
         // 未到达目标：重试导航
@@ -1475,13 +1519,15 @@ fn ensure_ctrip_window_on(
     }
 }
 
-// 触发携程窗口内的一次自动采集（fire-and-forget）。
-// 采集成功后由 collect_ctrip_current_hotel 命令负责回写 complete（见 pending_job 机制）。
-// 不再强依赖 ready()：只要按钮存在且空闲就点（页面懒加载时 ready 可能长期为 false）。
-fn trigger_ctrip_collect(win: &tauri::WebviewWindow) {
-    let _ = win.eval(
-        "(function(){try{window.__hrAutoCollect=1;var a=window.__hrCtripAuto;if(a&&a.collectNow){a.collectNow();return;}if(a&&a.run){a.run();return;}var b=document.getElementById('hr-collector-button');if(b&&b.dataset.busy!=='1'&&!b.disabled){b.click();}}catch(e){}})()",
-    );
+fn trigger_ctrip_collect(win: &tauri::WebviewWindow, attempt: i64) {
+    let _ = win.eval(&format!("window.__hrCtripAuto?.startAttempt?.({attempt})"));
+}
+
+fn attempt_status(state: &serde_json::Value, attempt: i64) -> Option<&str> {
+    if state.get("attempt")?.as_i64()? != attempt {
+        return None;
+    }
+    state.get("collectStatus")?.as_str()
 }
 
 // 判断携程窗口是否正被用户使用：窗口存在且可见（用户打开在浏览/登录）。
@@ -1607,6 +1653,7 @@ fn ctrip_schedule_tick(app: &tauri::AppHandle) {
         logging::info(&format!("[sched] 携程窗口当前 URL: {u}"));
     }
 
+    let attempt = now_millis();
     // 轮询触发采集 + 等 pending 被消费（采集命令回写成功后会清空 pending），最多 90s。
     // 同时读取页面采集状态：need_login/failed 时立即失败（不再空等），done_ok 时等 complete 回写。
     let start = SystemTime::now();
@@ -1646,11 +1693,7 @@ fn ctrip_schedule_tick(app: &tauri::AppHandle) {
             .try_state::<CollectorState>()
             .and_then(|s| s.ctrip_state.lock().ok().map(|v| v.clone()))
             .flatten()
-            .and_then(|v| {
-                v.get("collectStatus")
-                    .and_then(|x| x.as_str())
-                    .map(|s| s.to_string())
-            })
+            .and_then(|value| attempt_status(&value, attempt).map(str::to_owned))
             .unwrap_or_default();
         // 诊断：每轮记录页面采集状态（排查“未登录不早失败”时非常有用）
         logging::info(&format!(
@@ -1683,7 +1726,7 @@ fn ctrip_schedule_tick(app: &tauri::AppHandle) {
             );
             return;
         }
-        trigger_ctrip_collect(&win);
+        trigger_ctrip_collect(&win, attempt);
         std::thread::sleep(Duration::from_secs(env_secs(
             "HR_CTRIP_COLLECT_WAIT_SECS",
             6,
@@ -1741,7 +1784,6 @@ fn open_ctrip_window_impl(
         profile_dir.display()
     ));
 
-    // 关闭按钮 → 隐藏窗口（不销毁 WebView2，避免重建撞用户目录锁卡死）
     let _window =
         tauri::WebviewWindowBuilder::new(app, "ctrip-browser", tauri::WebviewUrl::External(url))
             .title("携程浏览器")
@@ -1751,6 +1793,17 @@ fn open_ctrip_window_impl(
             .additional_browser_args(CTRIP_WEBVIEW_ARGS)
             .initialization_script(include_str!("../ctrip-collector.js"))
             .on_page_load(|window, payload| {
+                let page = match (payload.url().host_str(), payload.url().path()) {
+                    (Some("hotels.ctrip.com"), "/") => "home",
+                    (Some("passport.ctrip.com"), _) => "passport",
+                    _ if ctrip_detail_target(payload.url()).is_some() => "detail",
+                    _ => "other",
+                };
+                logging::info(&format!(
+                    "[ctrip] navigation {:?} page={page} url={}",
+                    payload.event(),
+                    payload.url()
+                ));
                 let is_login = payload.url().host_str() == Some("passport.ctrip.com")
                     && payload.url().path() == "/user/login";
                 let title = match payload.event() {
@@ -1798,8 +1851,16 @@ fn open_ctrip_window_impl(
             .on_new_window(move |url, _features| {
                 // 这个回调在导航过程中同步触发，在里面直接 navigate() 属于重入，
                 // Windows 上会让 WebView2 挂住（表现为搜索要等接近一分钟），所以延后到下一轮再导航。
-                // 只接管酒店详情页（携程搜索就是通过 window.open 打开详情页），其余新窗口一律丢弃。
-                if let Some(target) = ctrip_detail_target(&url) {
+                // 只接管酒店详情页（携程搜索/“看过的酒店”都是通过 window.open 打开详情页），其余新窗口一律丢弃。
+                let target = ctrip_detail_target(&url);
+                let host = url.host_str().unwrap_or("");
+                let path = url.path();
+                if target.is_some() {
+                    logging::info(&format!("[ctrip] new-window allow host={host} path={path}"));
+                } else {
+                    logging::info(&format!("[ctrip] new-window deny host={host} path={path}"));
+                }
+                if let Some(target) = target {
                     let app_handle = app_handle.clone();
                     tauri::async_runtime::spawn_blocking(move || {
                         std::thread::sleep(Duration::from_millis(50));
@@ -1882,11 +1943,21 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        cloud_api_base, enqueue_outbox, init_local_db, is_allowed_api_base, migrate_profile_dir,
-        open_conn, read_outbox_payload, sanitize_user_id,
+        cloud_api_base, ctrip_detail_target, enqueue_outbox, init_local_db, is_allowed_api_base,
+        migrate_profile_dir, open_conn, ctrip_url_matches_hotel, read_outbox_payload,
+        sanitize_user_id,
     };
     use rusqlite::params;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn scheduler_only_uses_the_current_attempt() {
+        let previous = serde_json::json!({"attempt": 123, "collectStatus": "need_login"});
+        let manual = serde_json::json!({"collectStatus": "failed"});
+        assert_eq!(super::attempt_status(&previous, 124), None);
+        assert_eq!(super::attempt_status(&manual, 124), None);
+        assert_eq!(super::attempt_status(&previous, 123), Some("need_login"));
+    }
 
     fn temp_root(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -2159,5 +2230,73 @@ mod tests {
         assert!(!is_allowed_api_base("203.0.113.10:3000"));
         assert!(!is_allowed_api_base("http://a b.com"));
         assert!(!is_allowed_api_base(""));
+    }
+
+    #[test]
+    fn ctrip_new_window_allows_only_detail_pages() {
+        for ok in [
+            "https://hotels.ctrip.com/hotels/88524337.html?checkIn=2026-12-26&checkOut=2026-12-27",
+            "https://hotels.ctrip.com/hotels/detail?hotelId=88524337&checkIn=2026-12-26&checkOut=2026-12-27&adult=2",
+            "https://hotels.ctrip.com/hotels/detail/?hotelId=88524337",
+            "https://hotels.ctrip.com/hotels/detail?hotelid=88524337",
+            "https://m.ctrip.com/hotel/88524337.html",
+            "https://www.trip.com/hotels/detail?hotelId=123",
+        ] {
+            let url: tauri::Url = ok.parse().unwrap();
+            assert!(ctrip_detail_target(&url).is_some(), "should allow {ok}");
+        }
+        for bad in [
+            "https://hotels.ctrip.com/",
+            "https://hotels.ctrip.com/hotels/list?city=21194",
+            "https://hotels.ctrip.com/hotels/list?hotelId=88524337",
+            "https://hotels.ctrip.com/hotels/detail",
+            "https://hotels.ctrip.com/hotels/detail?hotelId=abc",
+            "https://hotels.ctrip.com/hotels/detail?hotelId=",
+            "https://hotels.ctrip.com.evil.example/hotels/detail?hotelId=123",
+            "https://example.com/hotels/detail?hotelId=123",
+        ] {
+            let url: tauri::Url = bad.parse().unwrap();
+            assert!(ctrip_detail_target(&url).is_none(), "should deny {bad}");
+        }
+    }
+
+    #[test]
+    fn ctrip_detail_id_matches_old_and_new_detail_urls() {
+        let old: tauri::Url = "https://hotels.ctrip.com/hotels/88524337.html"
+            .parse()
+            .unwrap();
+        let new: tauri::Url = "https://hotels.ctrip.com/hotels/detail?hotelId=88524337"
+            .parse()
+            .unwrap();
+        let other: tauri::Url = "https://hotels.ctrip.com/hotels/detail?hotelId=12345678"
+            .parse()
+            .unwrap();
+        assert_eq!(super::ctrip_detail_id(&old).as_deref(), Some("88524337"));
+        assert_eq!(super::ctrip_detail_id(&new).as_deref(), Some("88524337"));
+        assert_eq!(super::ctrip_detail_id(&other).as_deref(), Some("12345678"));
+    }
+
+    #[test]
+    fn ctrip_collect_url_matches_hotel_id_for_old_and_new_detail_pages() {
+        let old: tauri::Url = "https://hotels.ctrip.com/hotels/88524337.html?checkIn=2026-12-26"
+            .parse()
+            .unwrap();
+        let new: tauri::Url =
+            "https://hotels.ctrip.com/hotels/detail?hotelId=88524337&checkIn=2026-12-26"
+                .parse()
+                .unwrap();
+        let other: tauri::Url = "https://hotels.ctrip.com/hotels/detail?hotelId=12345678"
+            .parse()
+            .unwrap();
+        let mobile: tauri::Url = "https://m.ctrip.com/hotel/88524337.html".parse().unwrap();
+        let list: tauri::Url = "https://hotels.ctrip.com/hotels/list?hotelId=88524337"
+            .parse()
+            .unwrap();
+        assert!(ctrip_url_matches_hotel(&old, "88524337"));
+        assert!(ctrip_url_matches_hotel(&new, "88524337"));
+        assert!(!ctrip_url_matches_hotel(&new, "12345678"));
+        assert!(!ctrip_url_matches_hotel(&other, "88524337"));
+        assert!(!ctrip_url_matches_hotel(&mobile, "88524337"));
+        assert!(!ctrip_url_matches_hotel(&list, "88524337"));
     }
 }
