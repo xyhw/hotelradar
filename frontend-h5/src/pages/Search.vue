@@ -27,7 +27,14 @@
           </div>
           <div class="result-right">
             <van-button v-if="item._monitored" size="small" plain type="success" @click="goDetail(item)">查看详情</van-button>
-            <van-button v-else size="small" type="primary" @click="add(item)">添加为我的酒店</van-button>
+            <van-button
+              v-else
+              size="small"
+              type="primary"
+              :loading="addingId === itemKey(item)"
+              :disabled="Boolean(addingId)"
+              @click="add(item)"
+            >添加为我的酒店</van-button>
           </div>
         </div>
       </div>
@@ -50,6 +57,7 @@ const city = ref('')
 const providerId = ref('')
 const results = ref<any[]>([])
 const loading = ref(false)
+const addingId = ref('')
 const monitoredIds = ref<Set<string>>(new Set())
 const searchMeta = ref<HotelSearchMeta | null>(null)
 // 各 provider 的失败原因（如云端携程已下线），用于在无结果时给出明确提示
@@ -87,6 +95,8 @@ function markResultsMonitored() {
   }))
 }
 
+const itemKey = (item: any) => String(item.id || item.hotelId || item.name || '')
+
 const doSearch = async () => {
   if (!providerId.value.trim()) return showToast('请先选择来源')
   // 携程：云端搜索已下线，改由桌面端本地采集（跳转到本地携程采集页，在携程原页面搜索/添加）
@@ -118,6 +128,9 @@ const doSearch = async () => {
 }
 
 const add = async (item: any) => {
+  const key = itemKey(item)
+  if (addingId.value) return
+  addingId.value = key
   try {
     const payload = {
       hotelId: item.id || item.hotelId,
@@ -132,12 +145,14 @@ const add = async (item: any) => {
       address: item.address,
       detailUrl: item.detailUrl,
     }
-    await addMonitor(payload)
+    const res = await addMonitor(payload)
     showToast('酒店添加成功，接下来可以设置竞争圈。')
-    monitoredIds.value.add(String(payload.hotelId))
+    monitoredIds.value.add(String(res?.item?.hotelId || payload.hotelId))
     markResultsMonitored()
   } catch (e: any) {
     showToast(e.message || '添加失败')
+  } finally {
+    addingId.value = ''
   }
 }
 

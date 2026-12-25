@@ -18,4 +18,11 @@ describe('search errors surfaced to user', () => {
     assert.ok(search.includes('if (!response.results.length && searchErrors.value.length)'))
     assert.ok(search.includes('searchErrors.value[0].replace('))
   })
+
+  it('添加酒店按钮有 loading 与防重复提交，成功后按落库 hotelId 刷新状态', () => {
+    assert.ok(search.includes(':loading="addingId === itemKey(item)"'))
+    assert.ok(search.includes(':disabled="Boolean(addingId)"'))
+    assert.ok(search.includes('if (addingId.value) return'))
+    assert.ok(search.includes('res?.item?.hotelId || payload.hotelId'))
+  })
 })
