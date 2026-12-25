@@ -285,21 +285,28 @@ export function createModel(table, opts = {}) {
       return model.findOne({ _id: id }, projection, options);
     },
 
-    async findByIdAndUpdate(id, update = {}, o = {}) {
+    findByIdAndUpdate(id, update = {}, o = {}) {
       return model.findOneAndUpdate({ _id: id }, update, o);
     },
 
-    async findOneAndDelete(filter = {}) {
-      const jsonbSet = await getJsonbColumns(table);
-      const { sql, values } = buildWhere(filter, 1, jsonbSet);
-      const res = await query(
-        `DELETE FROM "${table}" WHERE ctid = (SELECT ctid FROM "${table}" WHERE ${sql} LIMIT 1) RETURNING *`,
-        values,
-      );
-      return materialize(res.rows[0] || null);
+    findOneAndDelete(filter = {}, options = {}) {
+      const promise = (async () => {
+        const jsonbSet = await getJsonbColumns(table);
+        const { sql, values } = buildWhere(filter, 1, jsonbSet);
+        const orderBy = buildOrderBy(options?.sort);
+        const res = await query(
+          `DELETE FROM "${table}" WHERE ctid = (
+             SELECT ctid FROM "${table}" WHERE ${sql}${orderBy} LIMIT 1
+           ) RETURNING *`,
+          values,
+        );
+        return materialize(res.rows[0] || null);
+      })();
+      promise.lean = () => promise;
+      return promise;
     },
 
-    async findByIdAndDelete(id) {
+    findByIdAndDelete(id) {
       return model.findOneAndDelete({ _id: id });
     },
 
@@ -334,12 +341,7 @@ export function createModel(table, opts = {}) {
             matchedCount += r.matchedCount || 0;
             modifiedCount += r.modifiedCount || 0;
           } else if (upsert) {
-            const merged = {
-              ...filter,
-              ...(update.$set || {}),
-              ...Object.fromEntries(Object.entries(update).filter(([k]) => !k.startsWith('$'))),
-            };
-            await model.create(merged);
+            await model.create(buildUpsertDoc(filter, update));
             upsertedCount += 1;
           }
         } else if (op?.updateMany) {
@@ -429,21 +431,26 @@ export function createModel(table, opts = {}) {
     },
 
     // 单语句 UPDATE ... RETURNING 原子，等价 Mongo findOneAndUpdate
-    async findOneAndUpdate(filter = {}, update = {}, o = {}) {
-      const { setSql, setParams, nextIndex } = await buildSet(update, table);
-      const jsonbSet = await getJsonbColumns(table);
-      const { sql, values } = buildWhere(filter, nextIndex, jsonbSet);
-      const res = await query(
-        `UPDATE "${table}" SET ${setSql} WHERE ctid = (
-           SELECT ctid FROM "${table}" WHERE ${sql} LIMIT 1
-         ) RETURNING *`,
-        [...setParams, ...values],
-      );
-      if (res.rows.length) return materialize(res.rows[0]);
-      if (o.upsert) {
-        return model.create(buildUpsertDoc(filter, update));
-      }
-      return null;
+    findOneAndUpdate(filter = {}, update = {}, o = {}) {
+      const promise = (async () => {
+        const { setSql, setParams, nextIndex } = await buildSet(update, table);
+        const jsonbSet = await getJsonbColumns(table);
+        const { sql, values } = buildWhere(filter, nextIndex, jsonbSet);
+        const orderBy = buildOrderBy(o?.sort);
+        const res = await query(
+          `UPDATE "${table}" SET ${setSql} WHERE ctid = (
+             SELECT ctid FROM "${table}" WHERE ${sql}${orderBy} LIMIT 1
+           ) RETURNING *`,
+          [...setParams, ...values],
+        );
+        if (res.rows.length) return materialize(res.rows[0]);
+        if (o.upsert) {
+          return model.create(buildUpsertDoc(filter, update));
+        }
+        return null;
+      })();
+      promise.lean = () => promise;
+      return promise;
     },
 
     async updateOne(filter = {}, update = {}, o = {}) {

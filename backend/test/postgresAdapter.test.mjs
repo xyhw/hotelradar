@@ -254,6 +254,26 @@ describe('postgres adapter', { skip: skip ? '未配置 PG_URL' : false }, () => 
     assert.equal(await PgScrapeJob.countDocuments({ _id: j._id }), 0);
   });
 
+  it('findOneAndUpdate 支持 sort 选择目标任务', async () => {
+    const PgScrapeJob = (await import('../src/db/postgres/models.mjs')).PgScrapeJob;
+    await PgScrapeJob.create({ userId: 'u', hotelId: 'sort-claim-low', providerId: 'ctrip', status: 'queued', priority: 1, queuedAt: new Date('2026-01-01T00:00:00Z') });
+    const high = await PgScrapeJob.create({ userId: 'u', hotelId: 'sort-claim-high', providerId: 'ctrip', status: 'queued', priority: 9, queuedAt: new Date('2026-01-02T00:00:00Z') });
+    const claimed = await PgScrapeJob.findOneAndUpdate(
+      { userId: 'u', providerId: 'ctrip', status: 'queued', hotelId: { $in: ['sort-claim-low', 'sort-claim-high'] } },
+      { $set: { status: 'running' } },
+      { sort: { priority: -1, queuedAt: 1 }, new: true },
+    ).lean();
+    assert.equal(claimed._id, high._id);
+    assert.equal(claimed.status, 'running');
+
+    const updatedUser = await PgUser.findByIdAndUpdate(
+      'u',
+      { $set: { nickname: 'N' } },
+      { new: true },
+    ).lean();
+    assert.equal(updatedUser.nickname, 'N');
+  });
+
   it('聚合：$group + $sum + $cond', async () => {
     const m = await import('../src/db/postgres/models.mjs');
     const PgMonitorList = m.PgMonitorList;
