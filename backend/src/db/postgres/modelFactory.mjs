@@ -77,16 +77,16 @@ export function createModel(table, opts = {}) {
     // 包含模式：'a b c' 只保留这些字段（附 _id）
     // 但注意 '+field' 表示“额外包含敏感字段”，不是“只留这些字段”
     const include = extra.find((e) => e && typeof e === 'object' && Array.isArray(e.__include) && !e.__plus);
+    const plusFields = extra
+      .filter((e) => e && typeof e === 'object' && Array.isArray(e.__include) && e.__plus)
+      .flatMap((e) => e.__include.map(camel));
     if (include) {
-      const keep = new Set(['_id', ...include.__include.map(camel)]);
+      const keep = new Set(['_id', ...include.__include.map(camel), ...plusFields]);
       const picked = {};
       for (const [k, v] of Object.entries(doc)) if (keep.has(k)) picked[k] = v;
       return picked;
     }
     // '+secretField'：仅取消该字段的敏感剔除，其余字段全保留（Mongo 语义）
-    const plusFields = extra
-      .filter((e) => e && typeof e === 'object' && Array.isArray(e.__include) && e.__plus)
-      .flatMap((e) => e.__include.map(camel));
     // sensitive 配置可能是蛇形（password_hash）或驼峰（passwordHash），统一转驼峰匹配
     const flags = extra.filter((e) => typeof e === 'string');
     const drop = [...sensitive.map(camel), ...flags.map(camel)]
@@ -200,9 +200,19 @@ export function createModel(table, opts = {}) {
           const includes = parts.filter((p) => !p.startsWith('-') && !p.startsWith('+'));
           if (excludes.length) extra.push(...excludes);
           // '+x' 只取消敏感剔除，不限制其它字段
-          if (plusFields.length) extra.push({ __include: plusFields, __plus: true });
+          if (plusFields.length) {
+            extra.push({ __include: plusFields.map((f) => f.split('.')[0]), __plus: true });
+          }
           // 普通包含（'a b c'）才做字段裁剪
-          if (includes.length) extra.push({ __include: includes });
+          if (includes.length) {
+            extra.push({ __include: includes.map((f) => f.split('.')[0]) });
+          }
+        } else if (s && typeof s === 'object') {
+          const entries = Object.entries(s);
+          const includes = entries.filter(([, v]) => v).map(([k]) => k.split('.')[0]);
+          const excludes = entries.filter(([, v]) => !v).map(([k]) => k.split('.')[0]);
+          if (includes.length) extra.push({ __include: [...new Set(includes)] });
+          else if (excludes.length) extra.push(...new Set(excludes));
         }
         return q;
       },
@@ -215,12 +225,29 @@ export function createModel(table, opts = {}) {
     return q;
   }
 
+  function applyQueryOptions(q, projection, options = {}) {
+    const proj = projection ?? options?.projection;
+    if (typeof proj === 'string') {
+      q.select(proj);
+    } else if (proj && typeof proj === 'object') {
+      const entries = Object.entries(proj);
+      const includes = entries.filter(([, v]) => v).map(([k]) => k.split('.')[0]);
+      const excludes = entries.filter(([, v]) => !v).map(([k]) => k.split('.')[0]);
+      if (includes.length) q.select([...new Set(includes)].join(' '));
+      else if (excludes.length) q.select([...new Set(excludes)].map((f) => `-${f}`).join(' '));
+    }
+    if (options?.sort) q.sort(options.sort);
+    if (options?.limit) q.limit(options.limit);
+    if (options?.skip) q.skip(options.skip);
+    return q;
+  }
+
   const model = {
     table,
 
     /** 返回可链式对象，本身可 await（等价 Mongoose find） */
-    find(filter = {}) {
-      return lazy(async (o) => {
+    find(filter = {}, projection = null, options = {}) {
+      const q = lazy(async (o) => {
         const jsonbSet = await getJsonbColumns(table);
         const { sql, values } = buildWhere(filter, 1, jsonbSet);
         let s = `SELECT * FROM "${table}" WHERE ${sql}`;
@@ -230,6 +257,7 @@ export function createModel(table, opts = {}) {
         const r = await query(s, values);
         return r.rows;
       });
+      return applyQueryOptions(q, projection, options);
     },
 
     /** 显式取数组（部分旧代码直接 await find，chain 的 then 已兼容） */
@@ -240,8 +268,8 @@ export function createModel(table, opts = {}) {
       return materialize(res.rows);
     },
 
-    findOne(filter = {}) {
-      return lazy(async (o) => {
+    findOne(filter = {}, projection = null, options = {}) {
+      const q = lazy(async (o) => {
         const jsonbSet = await getJsonbColumns(table);
         const { sql, values } = buildWhere(filter, 1, jsonbSet);
         let s = `SELECT * FROM "${table}" WHERE ${sql}`;
@@ -250,10 +278,11 @@ export function createModel(table, opts = {}) {
         const r = await query(s, values);
         return r.rows[0] || null;
       });
+      return applyQueryOptions(q, projection, options);
     },
 
-    findById(id) {
-      return model.findOne({ _id: id });
+    findById(id, projection = null, options = {}) {
+      return model.findOne({ _id: id }, projection, options);
     },
 
     async findByIdAndUpdate(id, update = {}, o = {}) {
@@ -412,36 +441,21 @@ export function createModel(table, opts = {}) {
       );
       if (res.rows.length) return materialize(res.rows[0]);
       if (o.upsert) {
-        const merged = { ...filter };
-        const flatUpdate = {
-          ...Object.fromEntries(Object.entries(update).filter(([k]) => !k.startsWith('$'))),
-          ...(update.$set || {}),
-        };
-        for (const [k, v] of Object.entries(flatUpdate)) {
-          if (v === undefined) continue;
-          if (!k.includes('.')) {
-            merged[k] = v;
-            continue;
-          }
-          const parts = k.split('.');
-          let target = merged;
-          for (let p = 0; p < parts.length - 1; p++) {
-            if (!target[parts[p]] || typeof target[parts[p]] !== 'object') target[parts[p]] = {};
-            target = target[parts[p]];
-          }
-          target[parts[parts.length - 1]] = v;
-        }
-        return model.create(merged);
+        return model.create(buildUpsertDoc(filter, update));
       }
       return null;
     },
 
-    async updateOne(filter = {}, update = {}) {
+    async updateOne(filter = {}, update = {}, o = {}) {
       const { setSql, setParams, nextIndex } = await buildSet(update, table);
       const jsonbSet = await getJsonbColumns(table);
       const { sql, values } = buildWhere(filter, nextIndex, jsonbSet);
       const res = await query(`UPDATE "${table}" SET ${setSql} WHERE ${sql}`, [...setParams, ...values]);
-      return { matchedCount: res.rowCount, modifiedCount: res.rowCount };
+      if ((res.rowCount || 0) === 0 && o?.upsert) {
+        const created = await model.create(buildUpsertDoc(filter, update));
+        return { matchedCount: 0, modifiedCount: 0, upsertedCount: 1, upsertedId: created._id };
+      }
+      return { matchedCount: res.rowCount, modifiedCount: res.rowCount, upsertedCount: 0 };
     },
 
     async updateMany(filter = {}, update = {}) {
@@ -498,6 +512,9 @@ export function createModel(table, opts = {}) {
 
 /** 生成 UPDATE 的 SET 子句，支持 $set/$inc/直接字段 */
 async function buildSet(update = {}, table) {
+  if (Array.isArray(update)) {
+    throw new Error('PG 适配层暂不支持聚合管道更新（请改用显式字段更新）');
+  }
   const sets = [];
   const params = [];
   let i = 1;
@@ -543,4 +560,58 @@ async function buildSet(update = {}, table) {
     i += 1;
   }
   return { setSql: sets.length ? sets.join(', ') : '"updated_at" = now()', setParams: params, nextIndex: i };
+}
+
+function isOperatorObject(value) {
+  return Boolean(
+    value
+    && typeof value === 'object'
+    && !Array.isArray(value)
+    && !(value instanceof Date)
+    && Object.keys(value).some((key) => key.startsWith('$')),
+  );
+}
+
+function setNested(target, path, value) {
+  const parts = String(path).split('.');
+  let cur = target;
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object' || Array.isArray(cur[parts[i]])) {
+      cur[parts[i]] = {};
+    }
+    cur = cur[parts[i]];
+  }
+  cur[parts[parts.length - 1]] = value;
+}
+
+function getNested(target, path) {
+  let cur = target;
+  for (const part of String(path).split('.')) {
+    if (cur == null || typeof cur !== 'object') return undefined;
+    cur = cur[part];
+  }
+  return cur;
+}
+
+/** 构造 upsert 插入文档：合并 filter 等值条件、$set/$setOnInsert、直接字段与 $inc 初值 */
+function buildUpsertDoc(filter = {}, update = {}) {
+  const doc = {};
+  for (const [key, value] of Object.entries(filter || {})) {
+    if (key.startsWith('$') || value === undefined || isOperatorObject(value)) continue;
+    doc[key] = value;
+  }
+  const flat = {
+    ...Object.fromEntries(Object.entries(update || {}).filter(([key]) => !key.startsWith('$'))),
+    ...(update?.$set || {}),
+    ...(update?.$setOnInsert || {}),
+  };
+  for (const [key, value] of Object.entries(flat)) {
+    if (value === undefined) continue;
+    setNested(doc, key, value);
+  }
+  for (const [key, value] of Object.entries(update?.$inc || {})) {
+    const current = Number(getNested(doc, key)) || 0;
+    setNested(doc, key, current + Number(value));
+  }
+  return doc;
 }

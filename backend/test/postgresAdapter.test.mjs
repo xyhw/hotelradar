@@ -26,7 +26,7 @@ describe('postgres adapter', { skip: skip ? '未配置 PG_URL' : false }, () => 
     const sql = fs.readFileSync(path.join(dir, '../src/db/postgres/schema.sql'), 'utf8');
     await query(sql);
     // 清空所有相关表，保证本测试可重复运行（唯一键/聚合计数不串）
-    await query('TRUNCATE users, scrape_records, scrape_jobs, monitor_lists, ai_advice_feedbacks, aibot_bots CASCADE');
+    await query('TRUNCATE users, scrape_records, scrape_jobs, monitor_lists, ai_advice_feedbacks, aibot_bots, system_configs CASCADE');
     // 预置测试所需的“用户”主体，满足各表 user_id 外键约束
     for (const uid of ['u', 'u1', 'u9']) {
       await PgUser.create({ _id: uid, username: 'fk_' + uid + '_' + Math.random().toString(36).slice(2, 6) });
@@ -62,12 +62,55 @@ describe('postgres adapter', { skip: skip ? '未配置 PG_URL' : false }, () => 
     assert.equal((await PgUser.find({ username: { $in: ['qa', 'qb'] } })).length, 2);
     assert.equal((await PgUser.find({ ...scope, username: { $in: ['qa', 'qb'], $ne: 'qa' } })).length, 1);
     assert.equal((await PgUser.find({ ...scope, username: { $in: ['qa', 'qb'], $regex: '^qa' } })).length, 1);
+    assert.equal((await PgUser.find({ ...scope, username: { $regex: /^qa/ } })).length, 1);
     assert.equal((await PgUser.find({ $and: [scope, { $or: [{ username: 'qa' }, { username: 'qb' }] }] })).length, 2);
   });
 
   it('findOneAndUpdate 原子更新', async () => {
     const u = await PgUser.findOneAndUpdate({ username: 't1' }, { $set: { plan: 'pro' } });
     assert.equal(u.plan, 'pro');
+  });
+
+  it('updateOne upsert 插入并支持嵌套 JSONB $set', async () => {
+    const { PgSystemConfig } = await import('../src/db/postgres/models.mjs');
+    await PgSystemConfig.updateOne(
+      { key: 'upsert.nested' },
+      { $set: { value: { jj_h5: 100 } } },
+      { upsert: true },
+    );
+    let row = await PgSystemConfig.findOne({ key: 'upsert.nested' }).lean();
+    assert.equal(row.value.jj_h5, 100);
+
+    await PgSystemConfig.updateOne(
+      { key: 'upsert.nested' },
+      { $set: { 'value.jj_h5': 200, 'value.jj_pc': 300 } },
+      { upsert: true },
+    );
+    row = await PgSystemConfig.findOne({ key: 'upsert.nested' }).lean();
+    assert.equal(row.value.jj_h5, 200);
+    assert.equal(row.value.jj_pc, 300);
+  });
+
+  it('JSONB 列支持字符串/数字/布尔值读写', async () => {
+    const { PgSystemConfig } = await import('../src/db/postgres/models.mjs');
+    await PgSystemConfig.updateOne(
+      { key: 'jsonb.scalar.string' },
+      { $set: { value: 'ctrip-user-1' } },
+      { upsert: true },
+    );
+    await PgSystemConfig.updateOne(
+      { key: 'jsonb.scalar.number' },
+      { $set: { value: 5 } },
+      { upsert: true },
+    );
+    await PgSystemConfig.updateOne(
+      { key: 'jsonb.scalar.boolean' },
+      { $set: { value: true } },
+      { upsert: true },
+    );
+    assert.equal((await PgSystemConfig.findOne({ key: 'jsonb.scalar.string' }).lean()).value, 'ctrip-user-1');
+    assert.equal((await PgSystemConfig.findOne({ key: 'jsonb.scalar.number' }).lean()).value, 5);
+    assert.equal((await PgSystemConfig.findOne({ key: 'jsonb.scalar.boolean' }).lean()).value, true);
   });
 
   it('JSONB 嵌套数组读写完整', async () => {
@@ -79,6 +122,26 @@ describe('postgres adapter', { skip: skip ? '未配置 PG_URL' : false }, () => 
     assert.equal(rec.rooms[0].name, '大床房');
     const back = await PgScrapeRecord.findOne({ hotelId: 'ctrip:123' }).lean();
     assert.equal(back.futurePrices[0].minPrice, 250);
+  });
+
+  it('JSONB 数组 $ne: [] 只命中非空数组', async () => {
+    const empty = await PgScrapeRecord.create({
+      userId: 'u1', hotelId: 'jsonb-empty', providerId: 'ctrip', providerHotelId: '1',
+      date: '2026-12-19', rooms: [], nearby: [], futurePrices: [],
+    });
+    const nonEmpty = await PgScrapeRecord.create({
+      userId: 'u1', hotelId: 'jsonb-nonempty', providerId: 'ctrip', providerHotelId: '1',
+      date: '2026-12-19', rooms: [{ name: '大床房', minPrice: 199 }], nearby: [{ name: '竞对' }], futurePrices: [{ date: '2026-12-20' }],
+    });
+    assert.equal(
+      await PgScrapeRecord.exists({ _id: empty._id, rooms: { $exists: true, $ne: [] } }),
+      null,
+      '空数组不应被 $ne: [] 命中',
+    );
+    assert.ok(
+      await PgScrapeRecord.exists({ _id: nonEmpty._id, rooms: { $exists: true, $ne: [] } }),
+      '非空数组应被 $ne: [] 命中',
+    );
   });
 
   it('唯一约束生效', async () => {
@@ -102,12 +165,71 @@ describe('postgres adapter', { skip: skip ? '未配置 PG_URL' : false }, () => 
     assert.equal(exc.nickname, undefined);
   });
 
+  it('select 支持对象投影与嵌套路径', async () => {
+    const PgScrapeRecord = (await import('../src/db/postgres/models.mjs')).PgScrapeRecord;
+    await PgScrapeRecord.create({
+      userId: 'u', hotelId: 'proj1', providerId: 'ctrip', providerHotelId: '1',
+      date: '2026-12-19', minPrice: 288, raw: { secret: 'x' },
+      pointAdvice: { summary: '建议', basis: { metric: 'price' } },
+    });
+    const objProj = await PgScrapeRecord.findOne({ hotelId: 'proj1' })
+      .select({ date: 1, minPrice: 1 })
+      .lean();
+    assert.equal(objProj.date, '2026-12-19');
+    assert.equal(objProj.minPrice, 288);
+    assert.equal(objProj.hotelId, undefined);
+    assert.equal(objProj.raw, undefined);
+
+    const nested = await PgScrapeRecord.findOne({ hotelId: 'proj1' })
+      .select('pointAdvice.basis')
+      .lean();
+    assert.equal(nested.pointAdvice?.basis?.metric, 'price');
+    assert.equal(nested.hotelId, undefined);
+  });
+
   it('findOne().sort() 能取到最新一条', async () => {
     const PgScrapeJob = (await import('../src/db/postgres/models.mjs')).PgScrapeJob;
     await PgScrapeJob.create({ userId: 'u', hotelId: 'h9', providerId: 'ctrip', status: 'queued', createdAt: new Date('2026-01-01') });
     await PgScrapeJob.create({ userId: 'u', hotelId: 'h9', providerId: 'ctrip', status: 'success', createdAt: new Date('2026-06-01') });
     const latest = await PgScrapeJob.findOne({ hotelId: 'h9' }).sort({ createdAt: -1 }).lean();
     assert.equal(latest.status, 'success');
+  });
+
+  it('find/findOne 支持投影与 sort/limit/skip 参数', async () => {
+    const PgScrapeRecord = (await import('../src/db/postgres/models.mjs')).PgScrapeRecord;
+    await PgScrapeRecord.create({ userId: 'u', hotelId: 'sort-param', providerId: 'ctrip', providerHotelId: '1', date: '2026-01-01', minPrice: 100, raw: { secret: 'x' } });
+    await PgScrapeRecord.create({ userId: 'u', hotelId: 'sort-param', providerId: 'ctrip', providerHotelId: '1', date: '2026-01-02', minPrice: 200, raw: { secret: 'y' } });
+    await PgScrapeRecord.create({ userId: 'u', hotelId: 'sort-param', providerId: 'ctrip', providerHotelId: '1', date: '2026-01-03', minPrice: 300, raw: { secret: 'z' } });
+
+    const sorted = await PgScrapeRecord.find(
+      { hotelId: 'sort-param' },
+      { raw: 0 },
+      { sort: { date: -1 }, limit: 2 },
+    ).lean();
+    assert.equal(sorted.length, 2);
+    assert.equal(sorted[0].date, '2026-01-03');
+    assert.equal(sorted[1].date, '2026-01-02');
+    assert.equal(sorted[0].raw, undefined, '投影 {raw:0} 应剔除 raw');
+
+    const earliest = await PgScrapeRecord.findOne(
+      { hotelId: 'sort-param' },
+      { raw: 0 },
+      { sort: { date: 1 } },
+    );
+    assert.equal(earliest.date, '2026-01-01');
+    assert.equal(earliest.raw, undefined);
+
+    const byId = await PgScrapeRecord.findById(sorted[0]._id, { raw: 0 }).lean();
+    assert.equal(byId.date, '2026-01-03');
+    assert.equal(byId.raw, undefined);
+
+    const included = await PgScrapeRecord.find(
+      { hotelId: 'sort-param' },
+      { date: 1, minPrice: 1 },
+    ).lean();
+    assert.equal(included[0].hotelId, undefined, '包含投影应裁掉未选字段');
+    assert.ok(included[0].date);
+    assert.ok(included[0].minPrice !== undefined);
   });
 
   it('JSONB 嵌套路径查询（等值/$exists/数值比较）', async () => {

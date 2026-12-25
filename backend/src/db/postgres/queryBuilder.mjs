@@ -123,7 +123,23 @@ export function buildWhere(filter = {}, startIndex = 1, jsonbSet = null) {
               idx += 1;
               break;
             case '$ne':
-              values.push(val); parts.push(`(${column} IS DISTINCT FROM $${idx})`); idx += 1; break;
+              if (topJsonb && val !== null) {
+                if (Array.isArray(val) || (typeof val === 'object' && !(val instanceof Date))) {
+                  values.push(JSON.stringify(val));
+                  parts.push(`(${column} IS DISTINCT FROM $${idx}::jsonb)`);
+                  idx += 1;
+                } else {
+                  values.push(JSON.stringify(val));
+                  values.push(JSON.stringify([val]));
+                  parts.push(`(${column} IS DISTINCT FROM $${idx}::jsonb AND NOT (jsonb_typeof(${column}) = 'array' AND ${column} @> $${idx + 1}::jsonb))`);
+                  idx += 2;
+                }
+                break;
+              }
+              values.push(val);
+              parts.push(`(${column} IS DISTINCT FROM $${idx})`);
+              idx += 1;
+              break;
             case '$gte':
             case '$gt':
             case '$lte':
@@ -147,7 +163,10 @@ export function buildWhere(filter = {}, startIndex = 1, jsonbSet = null) {
               }
               break;
             case '$regex':
-              values.push(String(val)); parts.push(`${column} ~* $${idx}`); idx += 1; break;
+              values.push(val instanceof RegExp ? val.source : String(val));
+              parts.push(`${column} ~* $${idx}`);
+              idx += 1;
+              break;
             default: break;
           }
         }

@@ -1,4 +1,4 @@
-import { describe, it, mock } from 'node:test';
+import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import mongoose from 'mongoose';
 
@@ -58,6 +58,7 @@ describe('_tryChannel structured failure fields', () => {
     const scraper = new HotelScraper();
     scraper.setMode(mode);
     scraper._sleepBeforeChannel = async () => {};
+    scraper._markChannelFailure = async () => ({});
     return scraper;
   };
 
@@ -145,6 +146,7 @@ describe('fetchHotelData stageFailures collection', () => {
     const scraper = new HotelScraper();
     scraper.setMode('api');
     scraper._sleepBeforeChannel = async () => {};
+    scraper._markChannelFailure = async () => ({});
     return scraper;
   };
   const connErr = (c) => Object.assign(new Error(c.toLowerCase() + ' x'), { code: c });
@@ -314,6 +316,7 @@ describe('_shouldRetryScrape whitelist decision', () => {
       const scraper = new HotelScraper();
       scraper.setMode('api');
       scraper._sleepBeforeChannel = async () => {};
+      scraper._markChannelFailure = async () => ({});
       return scraper;
     };
 
@@ -355,15 +358,30 @@ describe('fetchWithRetry retry budget and backoff invariants', () => {
   const hotel = { providerId: 'jinjiang', hotelId: 'jj_t1', name: 'T' };
   const checkIn = '2026-10-08';
   const checkOut = '2026-10-09';
-  // 用 node:test 的 mock timers 顶替全局 setTimeout，从而在不真实等待的前提下
-  // 精确断言 retryWithBackoff 的退避间隔（baseDelay/maxDelay 未被改动）。
-  const drain = async (n = 8) => {
-    for (let i = 0; i < n; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  // 记录退避延迟并立即触发回调：不真实等待，也不依赖 mock.timers 的 tick 时序。
+  const withFastTimers = async (fn) => {
+    const originalSetTimeout = globalThis.setTimeout;
+    const delays = [];
+    globalThis.setTimeout = (callback, ms, ...args) => {
+      // 只加速 retryWithBackoff 的退避定时器，避免干扰 pg/mongoose 等其它定时器
+      const stack = new Error().stack || '';
+      if (stack.includes('retryWithBackoff')) {
+        delays.push(Number(ms));
+        return originalSetTimeout(callback, 0, ...args);
+      }
+      return originalSetTimeout(callback, ms, ...args);
+    };
+    try {
+      return await fn(delays);
+    } finally {
+      globalThis.setTimeout = originalSetTimeout;
+    }
   };
   const freshScraper = () => {
     const scraper = new HotelScraper();
     scraper.setMode('api');
     scraper._sleepBeforeChannel = async () => {};
+    scraper._markChannelFailure = async () => ({});
     return scraper;
   };
   const chainErr = (code, extra = {}) =>
@@ -385,44 +403,23 @@ describe('fetchWithRetry retry budget and backoff invariants', () => {
     });
 
   it('白名单链错误按默认预算重试，退避间隔仍为 2000/4000ms', async () => {
-    mock.timers.enable({ apis: ['setTimeout'] });
-    try {
+    await withFastTimers(async (delays) => {
       const scraper = freshScraper();
       let attempts = 0;
       scraper.fetchHotelData = async () => {
         attempts += 1;
         throw chainErr('ENOTFOUND');
       };
-      const settled = scraper.fetchWithRetry(hotel, checkIn, checkOut).then(
-        (r) => r,
-        (e) => ({ threw: e }),
-      );
-      await drain();
-      assert.equal(attempts, 1, '首次尝试应立即执行');
-      mock.timers.tick(1999);
-      await drain();
-      assert.equal(attempts, 1, '未到 2000ms 不应重试（baseDelay 未被调小）');
-      mock.timers.tick(1);
-      await drain();
-      assert.equal(attempts, 2, '2000ms 后应发生第 1 次重试');
-      mock.timers.tick(3999);
-      await drain();
-      assert.equal(attempts, 2, '第 2 次重试前应等 4000ms');
-      mock.timers.tick(1);
-      await drain();
-      assert.equal(attempts, 3, '4000ms 后应发生第 2 次重试');
-      const res = await settled;
+      const res = await scraper.fetchWithRetry(hotel, checkIn, checkOut);
       assert.equal(attempts, 3, '默认 maxRetries=2 → 共 3 次尝试，预算未被放大');
+      assert.deepEqual(delays, [2000, 4000], '退避间隔应为 2000/4000ms');
       assert.equal(res.ok, false);
       assert.equal(res.threw, undefined);
-    } finally {
-      mock.timers.reset();
-    }
+    });
   });
 
   it('真实通道链重试时每轮仍按原通道顺序（H5 → PC）', async () => {
-    mock.timers.enable({ apis: ['setTimeout'] });
-    try {
+    await withFastTimers(async (delays) => {
       const scraper = freshScraper();
       const order = [];
       scraper._fetchViaH5 = async () => {
@@ -433,69 +430,34 @@ describe('fetchWithRetry retry budget and backoff invariants', () => {
         order.push('jj_pc');
         throw Object.assign(new Error('getaddrinfo ENOTFOUND x'), { code: 'ENOTFOUND' });
       };
-      const settled = scraper.fetchWithRetry(hotel, checkIn, checkOut).then(
-        (r) => r,
-        (e) => ({ threw: e }),
-      );
-      await drain();
-      assert.deepEqual(order, ['jj_h5', 'jj_pc'], '第 1 轮按原通道顺序');
-      mock.timers.tick(2000);
-      await drain();
-      assert.deepEqual(order, ['jj_h5', 'jj_pc', 'jj_h5', 'jj_pc'], '第 2 轮重跑整链且顺序不变');
-      mock.timers.tick(4000);
-      await drain();
-      const res = await settled;
+      const res = await scraper.fetchWithRetry(hotel, checkIn, checkOut);
       assert.deepEqual(
         order,
         ['jj_h5', 'jj_pc', 'jj_h5', 'jj_pc', 'jj_h5', 'jj_pc'],
         '预算内每轮都重跑完整通道链，顺序不变',
       );
+      assert.deepEqual(delays, [2000, 4000]);
       assert.equal(res.ok, false);
-    } finally {
-      mock.timers.reset();
-    }
+    });
   });
 
   it('退避上限仍为 12000ms（第 4 次重试等待被夹到上限而非 16000ms）', async () => {
-    mock.timers.enable({ apis: ['setTimeout'] });
-    try {
+    await withFastTimers(async (delays) => {
       const scraper = freshScraper();
       let attempts = 0;
       scraper.fetchHotelData = async () => {
         attempts += 1;
         throw chainErr('ECONNREFUSED');
       };
-      const settled = scraper.fetchWithRetry(hotel, checkIn, checkOut, 4).then(
-        (r) => r,
-        (e) => ({ threw: e }),
-      );
-      await drain();
-      mock.timers.tick(2000);
-      await drain();
-      assert.equal(attempts, 2);
-      mock.timers.tick(4000);
-      await drain();
-      assert.equal(attempts, 3);
-      mock.timers.tick(8000);
-      await drain();
-      assert.equal(attempts, 4);
-      mock.timers.tick(11999);
-      await drain();
-      assert.equal(attempts, 4, '第 4 次重试等待应被夹在 12000ms 上限');
-      mock.timers.tick(1);
-      await drain();
-      assert.equal(attempts, 5);
-      const res = await settled;
+      const res = await scraper.fetchWithRetry(hotel, checkIn, checkOut, 4);
       assert.equal(attempts, 5, 'maxRetries=4 → 共 5 次尝试（测试内传参，不改生产默认）');
+      assert.deepEqual(delays, [2000, 4000, 8000, 12000], '第 4 次重试等待应被夹在 12000ms 上限');
       assert.equal(res.ok, false);
-    } finally {
-      mock.timers.reset();
-    }
+    });
   });
 
   it('预算为 0 时白名单错误也不重试', async () => {
-    mock.timers.enable({ apis: ['setTimeout'] });
-    try {
+    await withFastTimers(async (delays) => {
       const scraper = freshScraper();
       let attempts = 0;
       scraper.fetchHotelData = async () => {
@@ -503,18 +465,14 @@ describe('fetchWithRetry retry budget and backoff invariants', () => {
         throw chainErr('ENOTFOUND');
       };
       const res = await scraper.fetchWithRetry(hotel, checkIn, checkOut, 0);
-      mock.timers.tick(600000);
-      await drain();
       assert.equal(attempts, 1, '预算为 0 时不新增重试轮');
+      assert.deepEqual(delays, []);
       assert.equal(res.ok, false);
-    } finally {
-      mock.timers.reset();
-    }
+    });
   });
 
   it('拒绝类链路错误一次即死，且未排入任何退避等待', async () => {
-    mock.timers.enable({ apis: ['setTimeout'] });
-    try {
+    await withFastTimers(async (delays) => {
       const scraper = freshScraper();
       let attempts = 0;
       scraper.fetchHotelData = async () => {
@@ -522,35 +480,28 @@ describe('fetchWithRetry retry budget and backoff invariants', () => {
         throw chainErr('ECONNRESET');
       };
       const res = await scraper.fetchWithRetry(hotel, checkIn, checkOut);
-      mock.timers.tick(600000);
-      await drain();
       assert.equal(attempts, 1, '拒绝类错误不得消耗重试预算，也没有挂起的退避定时器');
+      assert.deepEqual(delays, []);
       assert.equal(res.ok, false);
       assert.match(String(res.error), /SCRAPE_CHAIN_FAILED/);
-    } finally {
-      mock.timers.reset();
-    }
+    });
   });
 
   it('预算耗尽后的返回形状兼容队列，且不携带 URL/headers/响应体', async () => {
-    mock.timers.enable({ apis: ['setTimeout'] });
-    try {
+    await withFastTimers(async (delays) => {
       const scraper = freshScraper();
+      let attempts = 0;
       scraper.fetchHotelData = async () => {
+        attempts += 1;
         throw chainErr('ENOTFOUND', {
           url: 'https://h5.example.com/api?token=SECRET_TOKEN',
           headers: { cookie: 'session=SECRET_COOKIE' },
           response: { status: 502, body: 'SECRET_BODY' },
         });
       };
-      const settled = scraper.fetchWithRetry(hotel, checkIn, checkOut, 1).then(
-        (r) => r,
-        (e) => ({ threw: e }),
-      );
-      await drain();
-      mock.timers.tick(2000);
-      await drain();
-      const res = await settled;
+      const res = await scraper.fetchWithRetry(hotel, checkIn, checkOut, 1);
+      assert.equal(attempts, 2);
+      assert.deepEqual(delays, [2000]);
       assert.deepEqual(Object.keys(res).sort(), ['error', 'meta', 'ok'], '顶层形状与既有契约一致');
       assert.equal(res.ok, false);
       assert.equal(typeof res.error, 'string');
@@ -568,8 +519,6 @@ describe('fetchWithRetry retry budget and backoff invariants', () => {
       for (const secret of ['SECRET_TOKEN', 'SECRET_COOKIE', 'SECRET_BODY', 'h5.example.com', 'session=']) {
         assert.ok(!serialized.includes(secret), `返回结果不应包含敏感内容 ${secret}`);
       }
-    } finally {
-      mock.timers.reset();
-    }
+    });
   });
 });

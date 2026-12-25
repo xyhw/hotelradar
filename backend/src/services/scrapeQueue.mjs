@@ -221,13 +221,21 @@ function _schedulePoll() {
 
 async function _pollOnce() {
   // 兼容历史 queued job：providerId 缺失时按 hotelId 前缀回填后再消费（ctrip: > huazhu: > jinjiang 兔底）
-  await ScrapeJob.updateMany(
-    { status: 'queued', providerId: '' },
-    [{ $set: { providerId: { $cond: [
-      { $regexMatch: { input: '$hotelId', regex: /^ctrip:/ } }, 'ctrip',
-      { $cond: [{ $regexMatch: { input: '$hotelId', regex: /^huazhu:/ } }, 'huazhu', 'jinjiang'] },
-    ] } } }],
-  ).catch(() => {});
+  // 用普通 $set 分三步回填（兼容 PG 适配层；聚合管道更新仅在 Mongo 可用）。
+  try {
+    await ScrapeJob.updateMany(
+      { status: 'queued', providerId: '', hotelId: { $regex: '^ctrip:' } },
+      { $set: { providerId: 'ctrip' } },
+    );
+    await ScrapeJob.updateMany(
+      { status: 'queued', providerId: '', hotelId: { $regex: '^huazhu:' } },
+      { $set: { providerId: 'huazhu' } },
+    );
+    await ScrapeJob.updateMany(
+      { status: 'queued', providerId: '' },
+      { $set: { providerId: 'jinjiang' } },
+    );
+  } catch {}
 
   // main/competitor/future7d 全部按 providerId 共用并发池，避免同 provider 过量请求
   for (const providerId of ['jinjiang', 'huazhu', 'ctrip']) {

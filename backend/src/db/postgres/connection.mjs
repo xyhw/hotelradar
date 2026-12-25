@@ -39,7 +39,8 @@ export async function getTableColumns(table) {
 export function castJsonb(column, value, jsonbSet) {
   if (value === undefined || value === null) return value;
   if (!jsonbSet || !jsonbSet.has(column)) return value;
-  if (typeof value === 'string') return value; // 已是 JSON 字符串
+  // 统一按 JSON 值序列化：普通字符串必须带引号（如 SystemConfig.value='ctrip.pushUserId'），
+  // 否则 PG 会报 invalid input syntax for type json。
   return JSON.stringify(value);
 }
 
