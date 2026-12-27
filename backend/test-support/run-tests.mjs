@@ -18,6 +18,7 @@
 //   DB_DRIVER=postgres PG_URL=postgres://... npm test   # 复用已有 PostgreSQL（跳过 Mongo）
 //   TEST_CLI_ARGS="test/foo.test.mjs" npm test   # 仅跑指定文件
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 
@@ -84,7 +85,11 @@ function buildArgs() {
   const extra = (process.env.TEST_CLI_ARGS || '').trim();
   const passthrough = extra ? extra.split(/\s+/).filter(Boolean) : [];
   // 默认让 node 自动发现 test/ 下的用例；也支持透传指定文件/模式
-  return ['--test', ...passthrough];
+  if (passthrough.length) return ['--test', ...passthrough];
+  return fs.readdirSync(path.join(backendRoot, 'test'))
+    .filter((name) => name.endsWith('.test.mjs'))
+    .map((name) => path.join('test', name))
+    .sort();
 }
 
 // Node 22.14 的 test runner 在 scrapeFreshnessGate 子进程结束时
@@ -93,6 +98,14 @@ function buildArgs() {
 const RUNNER_IPC_BUG_FILES = new Set([
   'test/scrapeFreshnessGate.test.mjs',
   'test/wecomAibotChannelGate.test.mjs',
+  'test/aibotBindingModel.test.mjs',
+  'test/aibotBotModel.test.mjs',
+  'test/aibotDaemon.test.mjs',
+  'test/aibotIsolation.test.mjs',
+  'test/aibotRoutes.test.mjs',
+  'test/alertDeduplication.test.mjs',
+  'test/alertNotifyOnly.test.mjs',
+  'test/future7dDailyOnce.test.mjs',
 ]);
 
 function isRunnerIpcBugFile(file) {
@@ -131,11 +144,23 @@ async function run() {
   }
 
   const args = buildArgs();
-  const bypassFiles = args.filter(isRunnerIpcBugFile);
-  const runnerArgs = args.filter((file) => !isRunnerIpcBugFile(file));
+  const bypassFiles = [];
+  const runnerArgs = [];
+  for (const arg of args) {
+    if (arg === '--test') {
+      runnerArgs.push(arg);
+    } else if (isRunnerIpcBugFile(arg)) {
+      bypassFiles.push(arg);
+    } else {
+      runnerArgs.push(arg);
+    }
+  }
   let exitCode = 0;
 
   if (runnerArgs.length) {
+    if (runnerArgs.length > 1) {
+      log(`node ${runnerArgs.join(' ')}（已排除 ${bypassFiles.length} 个 runner IPC bug 文件）`);
+    }
     log(`node ${runnerArgs.join(' ')}`);
     exitCode = await new Promise((resolve) => {
       const child = spawn(process.execPath, runnerArgs, {

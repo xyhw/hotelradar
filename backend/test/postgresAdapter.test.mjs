@@ -28,8 +28,8 @@ describe('postgres adapter', { skip: skip ? '未配置 PG_URL' : false }, () => 
     // 清空所有相关表，保证本测试可重复运行（唯一键/聚合计数不串）
     await query('TRUNCATE users, scrape_records, scrape_jobs, monitor_lists, ai_advice_feedbacks, aibot_bots, system_configs CASCADE');
     // 预置测试所需的“用户”主体，满足各表 user_id 外键约束
-    for (const uid of ['u', 'u1', 'u9']) {
-      await PgUser.create({ _id: uid, username: 'fk_' + uid + '_' + Math.random().toString(36).slice(2, 6) });
+    for (const [index, uid] of ['u', 'u1', 'u9'].entries()) {
+      await PgUser.create({ _id: uid, username: `fk_${uid}_${index}` });
     }
   });
 
@@ -39,7 +39,7 @@ describe('postgres adapter', { skip: skip ? '未配置 PG_URL' : false }, () => 
   });
 
   it('create 返回 24 位 _id 且字段驼峰映射', async () => {
-    const u = await PgUser.create({ username: 't1', nickname: '测试', isActive: true });
+    const u = await PgUser.create({ username: 'pgad_t1', nickname: '测试', isActive: true });
     assert.equal(u._id.length, 24);
     assert.equal(u.nickname, '测试');
     assert.equal(u.isActive, true);
@@ -48,26 +48,26 @@ describe('postgres adapter', { skip: skip ? '未配置 PG_URL' : false }, () => 
   it('敏感字段不随查询返回，但确实落库', async () => {
     // 说明：User.passwordHash 在 Mongo schema 未设 select:false（登录流程需直接读取），
     // 因此 create()/findOne() 会返回该字段——与 Mongo 行为一致，这里断言“能取到且落库”。
-    const u = await PgUser.create({ username: 't2', passwordHash: 'SECRET' });
+    const u = await PgUser.create({ username: 'pgad_t2', passwordHash: 'SECRET' });
     assert.equal(u.passwordHash, 'SECRET');
-    const raw = await query("SELECT password_hash FROM users WHERE username='t2'");
+    const raw = await query("SELECT password_hash FROM users WHERE username='pgad_t2'");
     assert.equal(raw.rows[0].password_hash, 'SECRET');
   });
 
   it('查询操作符 $in/$ne/$exists/$regex/$or 正确', async () => {
     // 自包含：新建 qa/qb 两个专属用户，所有断言限定在 [qa,qb] 集合内，避免被其它测试行干扰
-    await PgUser.create({ username: 'qa' });
-    await PgUser.create({ username: 'qb' });
-    const scope = { username: { $in: ['qa', 'qb'] } };
-    assert.equal((await PgUser.find({ username: { $in: ['qa', 'qb'] } })).length, 2);
-    assert.equal((await PgUser.find({ ...scope, username: { $in: ['qa', 'qb'], $ne: 'qa' } })).length, 1);
-    assert.equal((await PgUser.find({ ...scope, username: { $in: ['qa', 'qb'], $regex: '^qa' } })).length, 1);
-    assert.equal((await PgUser.find({ ...scope, username: { $regex: /^qa/ } })).length, 1);
-    assert.equal((await PgUser.find({ $and: [scope, { $or: [{ username: 'qa' }, { username: 'qb' }] }] })).length, 2);
+    await PgUser.create({ username: 'pgad_qa' });
+    await PgUser.create({ username: 'pgad_qb' });
+    const scope = { username: { $in: ['pgad_qa', 'pgad_qb'] } };
+    assert.equal((await PgUser.find({ username: { $in: ['pgad_qa', 'pgad_qb'] } })).length, 2);
+    assert.equal((await PgUser.find({ ...scope, username: { $in: ['pgad_qa', 'pgad_qb'], $ne: 'pgad_qa' } })).length, 1);
+    assert.equal((await PgUser.find({ ...scope, username: { $in: ['pgad_qa', 'pgad_qb'], $regex: '^pgad_qa' } })).length, 1);
+    assert.equal((await PgUser.find({ ...scope, username: { $regex: /^pgad_qa/ } })).length, 1);
+    assert.equal((await PgUser.find({ $and: [scope, { $or: [{ username: 'pgad_qa' }, { username: 'pgad_qb' }] }] })).length, 2);
   });
 
   it('findOneAndUpdate 原子更新', async () => {
-    const u = await PgUser.findOneAndUpdate({ username: 't1' }, { $set: { plan: 'pro' } });
+    const u = await PgUser.findOneAndUpdate({ username: 'pgad_t1' }, { $set: { plan: 'pro' } });
     assert.equal(u.plan, 'pro');
   });
 
@@ -92,7 +92,7 @@ describe('postgres adapter', { skip: skip ? '未配置 PG_URL' : false }, () => 
   });
 
   it('updateOne 支持 $unset 并将字段置为 NULL', async () => {
-    const u = await PgUser.create({ username: 'unset-user', phone: '13510300720', passwordHash: 'SECRET' });
+    const u = await PgUser.create({ username: 'pgad_unset-user', phone: '13510300720', passwordHash: 'SECRET' });
     await PgUser.updateOne({ _id: u._id }, { $unset: { phone: '' } });
     const row = await PgUser.findById(u._id).lean();
     assert.equal(row.phone ?? undefined, undefined);
@@ -152,7 +152,7 @@ describe('postgres adapter', { skip: skip ? '未配置 PG_URL' : false }, () => 
   });
 
   it('唯一约束生效', async () => {
-    await assert.rejects(() => PgUser.create({ username: 't1' }), /duplicate|unique|重复键/i);
+    await assert.rejects(() => PgUser.create({ username: 'pgad_t1' }), /duplicate|unique|重复键/i);
   });
 
   it('链式 sort/limit 生效', async () => {
@@ -163,12 +163,12 @@ describe('postgres adapter', { skip: skip ? '未配置 PG_URL' : false }, () => 
   });
 
   it('select 包含/排除模式', async () => {
-    await PgUser.create({ username: 'sel1', nickname: 'N', passwordHash: 'H' });
-    const inc = await PgUser.findOne({ username: 'sel1' }).select('username').lean();
-    assert.equal(inc.username, 'sel1');
+    await PgUser.create({ username: 'pgad_sel1', nickname: 'N', passwordHash: 'H' });
+    const inc = await PgUser.findOne({ username: 'pgad_sel1' }).select('username').lean();
+    assert.equal(inc.username, 'pgad_sel1');
     assert.equal(inc.nickname, undefined);
-    const exc = await PgUser.findOne({ username: 'sel1' }).select('-nickname').lean();
-    assert.equal(exc.username, 'sel1');
+    const exc = await PgUser.findOne({ username: 'pgad_sel1' }).select('-nickname').lean();
+    assert.equal(exc.username, 'pgad_sel1');
     assert.equal(exc.nickname, undefined);
   });
 
@@ -437,10 +437,10 @@ describe('postgres adapter', { skip: skip ? '未配置 PG_URL' : false }, () => 
 
   it('toObject / toJSON（Mongoose 文档方法）', async () => {
     const PgUser = (await import('../src/db/postgres/models.mjs')).PgUser;
-    const u = await PgUser.findOne({ username: 't1' });
+    const u = await PgUser.findOne({ username: 'pgad_t1' });
     assert.equal(typeof u.toObject, 'function');
     const obj = u.toObject();
-    assert.equal(obj.username, 't1');
+    assert.equal(obj.username, 'pgad_t1');
     assert.equal(obj.save, undefined, 'toObject 结果不应带 save');
     // JSON.stringify 不产生循环或方法泄漏
     const s = JSON.stringify(u);
