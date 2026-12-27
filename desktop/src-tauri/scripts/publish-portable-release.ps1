@@ -35,7 +35,8 @@ $tag = "v$Version"
 # Require an existing pushed tag. Never let gh silently tag unrelated remote HEAD.
 & git -C (Join-Path $PSScriptRoot '..\..\..') ls-remote --exit-code --tags origin "refs/tags/$tag" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Push a reviewed release tag $tag first; this script does not push code." }
-& gh release view $tag --repo xyhw/hotelradar 2>$null
-if ($LASTEXITCODE -eq 0) { throw "Release $tag already exists; refusing to replace it." }
+$existingReleases = & gh release list --repo xyhw/hotelradar --limit 100 --json tagName | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw 'Could not query existing GitHub Releases; refusing to publish without a reliable duplicate check.' }
+if (@($existingReleases | Where-Object { $_.tagName -eq $tag }).Count -gt 0) { throw "Release $tag already exists; refusing to replace it." }
 & gh release create $tag $asset $signature $zip --repo xyhw/hotelradar --verify-tag --draft --title "HotelRadar $Version (portable)" --notes-file $NotesFile
 if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
