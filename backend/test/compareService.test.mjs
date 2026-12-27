@@ -7,6 +7,7 @@ import {
   buildCompetitorSeries,
   matchCounterpartRoom,
 } from '../src/services/compareService.mjs'
+import { getComparePayloadWithCache } from '../src/routes/monitor.mjs'
 
 test('buildPriceCompareMatrix ranks rows and computes gaps', () => {
   const my = { minPrice: 309 }
@@ -73,9 +74,46 @@ test('matchCounterpartRoom matches exact name, then contains, then lowest-price 
   assert.deepEqual(matchCounterpartRoom(myRooms, [{ name: '商务双床房', minPrice: 315 }], '标准双床房'), { name: '商务双床房', minPrice: 315 })
 })
 
+test('compare cache hit merges latest configured Ctrip price, rooms, and timeline', async () => {
+  const cached = {
+    matrix: [{ hotelId: '', hotelName: '我的酒店', minPrice: 300, isMine: true, gap: null, rank: 1 }],
+    competitorRooms: {},
+    competitorSeries: {},
+    myRooms: [],
+    mySeries: [],
+  }
+  let cacheKey = ''
+  const result = await getComparePayloadWithCache('user-1', 'ctrip:main', {}, [
+    { hotelId: 'ctrip:comp', name: '配置竞对' },
+  ], {
+    cacheGet: async (key) => { cacheKey = key; return cached },
+    cacheSet: async () => assert.fail('cache hit should not write'),
+    getUserEntitlements: async () => ({ premiumCompareEnabled: true, stockFieldVisible: true }),
+    recordModel: {
+      findOne: (query) => {
+        assert.equal(query.hotelId, 'ctrip:comp')
+        return { sort: () => ({ lean: async () => ({
+          hotelId: 'ctrip:comp', hotelName: '独立采集名称', minPrice: 219,
+          date: '2026-12-27', scrapedAt: new Date('2026-12-27T08:00:00Z'),
+          rooms: [{ name: '携程大床房', minPrice: 219, stock: 2, status: '紧张' }],
+        }) }) }
+      },
+    },
+  })
+  assert.equal(cacheKey, 'compare:user-1:ctrip:main')
+  const competitor = result.matrix.find(row => row.hotelId === 'ctrip:comp')
+  assert.equal(competitor.hotelName, '配置竞对')
+  assert.equal(competitor.minPrice, 219)
+  assert.equal(competitor.rank, 1)
+  assert.deepEqual(result.competitorRooms['ctrip:comp'], [{ name: '携程大床房', minPrice: 219, stock: 2, status: '紧张' }])
+  assert.deepEqual(result.competitorSeries['ctrip:comp'], [{ date: '2026-12-27', price: 219 }])
+})
+
 test('monitor routes expose compare endpoints', async () => {
   const src = (await import('node:fs')).readFileSync(new URL('../src/routes/monitor.mjs', import.meta.url), 'utf8')
   assert.ok(src.includes('/compare/:hotelId'), '缺少 compare 路由')
   assert.ok(src.includes('/compare/:hotelId/competitor/:competitorHotelId'), '缺少竞对下钻路由')
   assert.ok(src.includes('buildComparePayload'), '路由应使用 compareService 装配函数')
+  assert.match(src, /monitor\.competitorHotels \|\| \[\]/)
+  assert.match(src, /hotelName: configured\.name \|\| configured\.hotelName/)
 })

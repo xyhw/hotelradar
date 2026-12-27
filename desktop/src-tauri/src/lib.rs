@@ -30,8 +30,8 @@ fn env_secs(name: &str, default_secs: u64) -> u64 {
 
 struct CollectorState {
     last_url: Mutex<String>,
-    // 云端调度下发的“待完成”任务（jobId, providerHotelId）：本地采集成功时由采集命令回写 complete。
-    pending_job: Mutex<Option<(String, String)>>,
+    // 云端调度下发的“待完成”任务（jobId, providerHotelId, leaseToken）：本地采集成功时回写 complete。
+    pending_job: Mutex<Option<(String, String, String)>>,
     // 携程页面最近上报的状态（登录态/是否详情页/是否有采集按钮），供调度器决策。
     ctrip_state: Mutex<Option<serde_json::Value>>,
     // 当前这一轮采集是否为“后台自动采集”（调度器驱动）：自动采集完成后静默收尾，
@@ -956,8 +956,8 @@ async fn collect_ctrip_current_hotel(
         .try_state::<CollectorState>()
         .and_then(|s| s.pending_job.lock().ok().map(|p| p.as_ref().cloned()))
         .flatten()
-        .filter(|(_, hid)| hid == &payload.hotel_id);
-    if let Some((job_id, _hid)) = matched_job {
+        .filter(|(_, hid, _)| hid == &payload.hotel_id);
+    if let Some((job_id, _hid, lease_token)) = matched_job {
         let base = cloud_api_base();
         let enc_body = serde_json::json!({
             "idempotencyKey": format!("{}-{}", payload.hotel_id, nonce),
@@ -972,11 +972,13 @@ async fn collect_ctrip_current_hotel(
             "scrapedAt": payload.scraped_at,
             "roomList": payload.room_list,
             "rooms": upload_rooms,
+            "leaseToken": lease_token,
         });
         let job_token = settings.token.clone();
         // 注意：此处处于 async 命令的线程（tokio worker）；sched_http 用 reqwest::blocking，
         // 必须放到 spawn_blocking，否则会 panic（Cannot drop a runtime in a context where blocking is not allowed）。
         let job_id_c = job_id.clone();
+        let lease_token_c = lease_token.clone();
         let status_c = status;
         let message_c = message.clone();
         let last_err = last_error_text.clone();
@@ -1005,6 +1007,7 @@ async fn collect_ctrip_current_hotel(
                     Some(serde_json::json!({
                         "errorCode": code,
                         "errorLayer": "DESKTOP",
+                        "leaseToken": lease_token_c,
                         "errorMessage": message_c,
                     })),
                 );
@@ -2200,6 +2203,11 @@ fn ctrip_schedule_tick(app: &tauri::AppHandle) {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let lease_token = job
+        .get("leaseToken")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let hotel_id = job
         .get("providerHotelId")
         .and_then(|v| v.as_str())
@@ -2211,7 +2219,7 @@ fn ctrip_schedule_tick(app: &tauri::AppHandle) {
         .unwrap_or("")
         .to_string();
     let detail_url = format!("https://hotels.ctrip.com/hotels/detail?hotelId={hotel_id}");
-    if job_id.is_empty() || hotel_id.is_empty() {
+    if job_id.is_empty() || hotel_id.is_empty() || lease_token.is_empty() {
         logging::warn("[sched] 认领任务字段缺失，跳过");
         return;
     }
@@ -2238,7 +2246,7 @@ fn ctrip_schedule_tick(app: &tauri::AppHandle) {
                 &format!("{base}/api/desktop/ctrip/jobs/{job_id}/fail"),
                 &settings.token,
                 Some(
-                    serde_json::json!({ "errorCode": "OPEN_FAILED", "errorLayer": "DESKTOP", "errorMessage": e.to_string() }),
+                    serde_json::json!({ "errorCode": "OPEN_FAILED", "errorLayer": "DESKTOP", "errorMessage": e.to_string(), "leaseToken": lease_token }),
                 ),
             );
             return;
@@ -2251,7 +2259,7 @@ fn ctrip_schedule_tick(app: &tauri::AppHandle) {
     // 3) 登记 pending（由采集命令 collect_ctrip_current_hotel 成功后负责回写 complete）
     if let Some(state) = app.try_state::<CollectorState>() {
         if let Ok(mut p) = state.pending_job.lock() {
-            *p = Some((job_id.clone(), hotel_id.clone()));
+            *p = Some((job_id.clone(), hotel_id.clone(), lease_token.clone()));
         }
         // 标记本轮为后台自动采集：采集完成后静默收尾（不弹主窗口、不打扰用户）
         if let Ok(mut a) = state.auto_collect.lock() {
@@ -2276,7 +2284,7 @@ fn ctrip_schedule_tick(app: &tauri::AppHandle) {
             &format!("{base}/api/desktop/ctrip/jobs/{job_id}/fail"),
             &settings.token,
             Some(
-                serde_json::json!({ "errorCode": "OPEN_FAILED", "errorLayer": "DESKTOP", "errorMessage": e }),
+                serde_json::json!({ "errorCode": "OPEN_FAILED", "errorLayer": "DESKTOP", "errorMessage": e, "leaseToken": lease_token }),
             ),
         );
         return;
@@ -2309,7 +2317,7 @@ fn ctrip_schedule_tick(app: &tauri::AppHandle) {
                 &format!("{base}/api/desktop/ctrip/jobs/{job_id}/fail"),
                 &settings.token,
                 Some(
-                    serde_json::json!({ "errorCode": "TIMEOUT", "errorLayer": "DESKTOP", "errorMessage": "本地采集超时（页面未就绪）" }),
+                    serde_json::json!({ "errorCode": "TIMEOUT", "errorLayer": "DESKTOP", "errorMessage": "本地采集超时（页面未就绪）", "leaseToken": lease_token }),
                 ),
             );
             return;
@@ -2356,7 +2364,7 @@ fn ctrip_schedule_tick(app: &tauri::AppHandle) {
                 &format!("{base}/api/desktop/ctrip/jobs/{job_id}/fail"),
                 &settings.token,
                 Some(
-                    serde_json::json!({ "errorCode": if collect_status == "need_login" { "CTRIP_LOGIN_WALL" } else { "SCRAPE_FAILED" }, "errorLayer": "DESKTOP", "errorMessage": msg }),
+                    serde_json::json!({ "errorCode": if collect_status == "need_login" { "CTRIP_LOGIN_WALL" } else { "SCRAPE_FAILED" }, "errorLayer": "DESKTOP", "errorMessage": msg, "leaseToken": lease_token }),
                 ),
             );
             return;

@@ -175,7 +175,7 @@ router.post('/refresh',
     try {
       const { hotelId } = req.body;
       const hotels = hotelId
-        ? await MonitorList.find({ userId: req.user._id, hotelId, isActive: true, role: { $ne: 'competitor' } })
+        ? await MonitorList.find({ userId: req.user._id, hotelId, isActive: true })
         : await MonitorList.find({ userId: req.user._id, isActive: true, role: { $ne: 'competitor' } });
 
       if (hotels.length === 0) return res.status(404).json({ error: '未找到监控酒店' });
@@ -811,7 +811,7 @@ function makeCompareCacheKey(userId, hotelId) {
   return `compare:${String(userId)}:${String(hotelId)}`;
 }
 
-async function buildComparePayload(userId, hotelId) {
+async function buildComparePayload(userId, hotelId, configuredCompetitors = []) {
   // 近 N 个采集日（一天 30+ 条，先在 Mongo 按日聚合再限条数，避免 limit(条) 截断成几天）
   const recentDates = await ScrapeRecord.distinct('date', { userId, hotelId: String(hotelId) });
   const dateWindow = recentDates.filter(Boolean).sort().slice(-COMPARE_HISTORY_DAYS);
@@ -840,12 +840,27 @@ async function buildComparePayload(userId, hotelId) {
 
   // 竞对列表：最近一次带竞对快照的主形态记录（最新一条可能当轮竞对采集失败而 nearby 为空，回退避免竞对区整体消失）
   const latestWithNearby = effectiveOrdered.toReversed().find(r => Array.isArray(r.nearby) && r.nearby.length > 0) || latest;
-  const latestNearby = (latestWithNearby.nearby || []).map(n => ({
-    hotelId: n.hotelId || n.providerHotelId || '',
-    hotelName: n.name || '',
-    minPrice: n.minPrice ?? null,
-    distance: n.distance ?? null,
-  }));
+  const nearbyById = new Map((latestWithNearby.nearby || []).map(n => [
+    String(n.hotelId || n.providerHotelId || ''),
+    {
+      hotelId: String(n.hotelId || n.providerHotelId || ''),
+      hotelName: n.name || '',
+      minPrice: n.minPrice ?? null,
+      distance: n.distance ?? null,
+    },
+  ]).filter(([id]) => id));
+  // 已配置的竞对不能因为主采记录缺少 nearby 快照而从比较结果中消失。
+  for (const configured of configuredCompetitors || []) {
+    const id = String(configured?.hotelId || '');
+    if (!id || nearbyById.has(id)) continue;
+    nearbyById.set(id, {
+      hotelId: id,
+      hotelName: configured.name || configured.hotelName || id,
+      minPrice: null,
+      distance: configured.distance ?? null,
+    });
+  }
+  const latestNearby = [...nearbyById.values()];
 
   const matrix = buildPriceCompareMatrix(my, latestNearby);
   // v2 M4：事件/序列同样用主形态集合，避免竞对补采价与主采价在同日产生假价格变动事件
@@ -941,14 +956,77 @@ export function stripStockFields(payload) {
   return next;
 }
 
-async function getComparePayloadWithCache(userId, hotelId, user) {
+export async function getComparePayloadWithCache(userId, hotelId, user, configuredCompetitors = [], deps = {}) {
+  const readCache = deps.cacheGet || cacheGet;
+  const writeCache = deps.cacheSet || cacheSet;
+  const recordModel = deps.recordModel || ScrapeRecord;
+  const entitlementsFor = deps.getUserEntitlements || getUserEntitlements;
   const cacheKey = makeCompareCacheKey(userId, hotelId);
-  let payload = await cacheGet(cacheKey);
+  let payload = await readCache(cacheKey);
+  // 配置中的竞对属于用户私有关系，不能因缓存里旧 payload 缺行而隐藏；合并在响应副本，避免污染共享缓存。
   if (!payload) {
-    payload = await buildComparePayload(userId, hotelId);
-    await cacheSet(cacheKey, payload, COMPARE_CACHE_TTL_SEC);
+    payload = await buildComparePayload(userId, hotelId, configuredCompetitors);
+    await writeCache(cacheKey, payload, COMPARE_CACHE_TTL_SEC);
   }
-  const entitlements = await getUserEntitlements(user);
+  const knownIds = new Set((payload.matrix || []).map(row => String(row.hotelId)));
+  const configuredRows = (configuredCompetitors || [])
+    .filter(row => row?.hotelId && !knownIds.has(String(row.hotelId)))
+    .map(row => ({
+      hotelId: String(row.hotelId),
+      hotelName: row.name || row.hotelName || String(row.hotelId),
+      minPrice: null,
+      isMine: false,
+      gap: null,
+    }));
+  if (configuredRows.length) payload = { ...payload, matrix: [...(payload.matrix || []), ...configuredRows] };
+
+  // 本地携程采集直接写入竞对自己的 ScrapeRecord，不会触发主店 compare 缓存失效。
+  // 每次响应都用这些配置竞对的最新独立记录回填缓存副本，避免旧缓存让已采成功的竞对
+  // 继续显示“等待采集”，也确保点击详情能看到本地采集的房型。
+  const configuredIds = [...new Set((configuredCompetitors || [])
+    .map(row => String(row?.hotelId || '')).filter(id => id.startsWith('ctrip:')))];
+  if (configuredIds.length) {
+    // 每店只取最新一条，避免每次缓存命中仍把竞对全部历史拉入内存。
+    const records = await Promise.all(configuredIds.map(id => recordModel.findOne(
+      { userId, hotelId: id },
+      { hotelId: 1, hotelName: 1, minPrice: 1, rooms: 1, date: 1, scrapedAt: 1 },
+    ).sort({ scrapedAt: -1 }).lean()));
+    const latestById = new Map();
+    for (const record of records) {
+      if (!record) continue;
+      const id = String(record.hotelId || '');
+      if (id && !latestById.has(id)) latestById.set(id, record);
+    }
+    const matrix = (payload.matrix || []).map(row => {
+      const record = latestById.get(String(row.hotelId));
+      if (!record) return row;
+      return {
+        ...row,
+        hotelName: row.hotelName || record.hotelName || row.hotelId,
+        minPrice: Number(record.minPrice) > 0 ? Number(record.minPrice) : row.minPrice,
+      };
+    });
+    const competitorRooms = { ...(payload.competitorRooms || {}) };
+    const competitorSeries = { ...(payload.competitorSeries || {}) };
+    for (const [id, record] of latestById) {
+      competitorRooms[id] = Array.isArray(record.rooms)
+        ? record.rooms.map(room => ({ name: room.name, minPrice: room.minPrice, stock: room.stock, status: room.status }))
+        : [];
+      if (Number(record.minPrice) > 0 && record.date) {
+        const series = [...(competitorSeries[id] || [])];
+        const existingIndex = series.findIndex(point => point.date === record.date);
+        const point = { date: record.date, price: Number(record.minPrice) };
+        if (existingIndex >= 0) series[existingIndex] = point;
+        else series.push(point);
+        competitorSeries[id] = series.sort((a, b) => String(a.date).localeCompare(String(b.date))).slice(-COMPARE_HISTORY_DAYS);
+      }
+    }
+    const myRow = matrix.find(row => row.isMine) || { minPrice: null };
+    const rankedMatrix = buildPriceCompareMatrix(myRow, matrix.filter(row => !row.isMine));
+    payload = { ...payload, matrix: rankedMatrix, competitorRooms, competitorSeries };
+  }
+
+  const entitlements = await entitlementsFor(user);
   if (!entitlements?.premiumCompareEnabled) {
     payload = stripPremiumFields(payload);
   }
@@ -963,7 +1041,7 @@ router.get('/compare/:hotelId', authenticate, async (req, res, next) => {
     const { hotelId } = req.params;
     const monitor = await MonitorList.findOne({ userId: req.user._id, hotelId: String(hotelId) }).lean();
     if (!monitor) return res.status(404).json({ error: '未找到该监控酒店' });
-    const payload = await getComparePayloadWithCache(req.user._id, hotelId, req.user);
+    const payload = await getComparePayloadWithCache(req.user._id, hotelId, req.user, monitor.competitorHotels || []);
     res.json(payload);
   } catch (err) { next(err); }
 });
@@ -973,9 +1051,9 @@ router.get('/compare/:hotelId/competitor/:competitorHotelId', authenticate, asyn
     const { hotelId, competitorHotelId } = req.params;
     const monitor = await MonitorList.findOne({ userId: req.user._id, hotelId: String(hotelId) }).lean();
     if (!monitor) return res.status(404).json({ error: '未找到该监控酒店' });
-    const payload = await getComparePayloadWithCache(req.user._id, hotelId, req.user);
+    const payload = await getComparePayloadWithCache(req.user._id, hotelId, req.user, monitor.competitorHotels || []);
     const compId = String(competitorHotelId);
-    const compMatrixRow = payload.matrix.find(r => r.hotelId === compId) || null;
+    const compMatrixRow = payload.matrix.find(r => String(r.hotelId) === compId) || null;
     const compRooms = payload.competitorRooms[compId] || [];
     // 逐房型对标：我的每个房型 vs 对方匹配房型（同名→包含→最低价兜底）
     const roomCompare = (payload.myRooms || []).map(room => {

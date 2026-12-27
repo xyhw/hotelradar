@@ -427,15 +427,21 @@ router.post('/monitor/:hotelId/competitors/from-ctrip',
         },
         { upsert: true, new: true, setDefaultsOnInsert: true },
       );
+      // 统一队列入队；云端消费者跳过携程，由桌面端认领并复用本机登录态执行。
       const hidden = await MonitorList.findOne({ userId: req.user._id, hotelId: ctx.hotelId }).lean();
-      if (hidden) {
-        triggerScrape(req.user, [hidden], { manual: true, source: 'competitor_add' })
-          .catch((e) => console.error('[competitor.add_from_ctrip] immediate scrape failed:', e?.message || e));
-      }
+      const jobIds = hidden && !existing
+        ? await triggerScrape(req.user, [hidden], { manual: true, source: 'competitor_add' })
+          .catch((e) => {
+            console.error('[competitor.add_from_ctrip] immediate scrape failed:', e?.message || e);
+            return [];
+          })
+        : [];
 
       res.json({
         ok: true,
         already: Boolean(existing),
+        jobIds,
+        queueWarning: !existing && !jobIds.length ? '竞对已添加，但采集未入队，请点击立即采集重试' : '',
         competitorHotels: item.competitorHotels || [],
         competitorLimit: limit,
       });

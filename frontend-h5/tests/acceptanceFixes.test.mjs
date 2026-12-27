@@ -22,6 +22,9 @@ test('configured competitors remain named while compare data is empty', () => {
   assert.ok(hub.includes('pendingCompetitors'))
   assert.ok(hub.includes('hotel.name || hotel.hotelName || hotel.hotelId'))
   assert.ok(hub.includes('等待采集价格'))
+  assert.match(hub, /@click="goDetail\(String\(hotel\.hotelId\)\)"/)
+  assert.match(hub, /@click="collectCompetitor\(hotel\)"/)
+  assert.ok(hub.includes('triggerRefresh(hotelId)'))
 })
 
 test('Ctrip competitor/search flow is explicit and candidate refresh is hidden', () => {
@@ -32,10 +35,23 @@ test('Ctrip competitor/search flow is explicit and candidate refresh is hidden',
   assert.ok(search.includes('管理竞争圈酒店'))
 })
 
+test('desktop updater uses concise inline progress instead of release-note overflow', () => {
+  const app = read('../src/App.vue')
+  const updater = read('../src/services/portableUpdate.mjs')
+  assert.ok(app.includes('update-progress-fill'))
+  assert.ok(app.includes('立即更新'))
+  assert.ok(app.includes('稍后'))
+  assert.ok(app.includes("listen('hotelradar-update-progress'"))
+  assert.ok(app.includes('showDesktopNotice(msg)'))
+  assert.ok(app.includes('class="desktop-toast"'))
+  assert.ok(!updater.includes('result.body ?'))
+})
+
 test('desktop shared navigation and popup viewport reserve the 236px sidebar', () => {
   const app = read('../src/App.vue')
   const workspace = read('../src/pages/HotelWorkspace.vue')
   assert.ok(app.includes('page-navigation'))
+  assert.ok(app.includes('showBackButton'))
   assert.ok(app.includes('hotelradar-desktop'))
   assert.ok(app.includes('calc(100% - 236px)'))
   assert.ok(workspace.includes('添加我的酒店'))

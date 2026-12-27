@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::Emitter;
 
 const RELEASES_API: &str = "https://api.github.com/repos/xyhw/hotelradar/releases/latest";
 // Raw Minisign key, not Tauri's base64-encoded public-key file.
@@ -220,7 +221,7 @@ fn portable_dir(current: &Path) -> Result<&Path, String> {
     Ok(dir)
 }
 
-fn prepare_update() -> Result<(PathBuf, PathBuf, PathBuf), String> {
+fn prepare_update(app: &tauri::AppHandle) -> Result<(PathBuf, PathBuf, PathBuf), String> {
     let current = std::env::current_exe().map_err(|error| error.to_string())?;
     let dir = portable_dir(&current)?;
     let release = latest_release()?.ok_or_else(|| "尚未发布正式版本".to_string())?;
@@ -232,14 +233,47 @@ fn prepare_update() -> Result<(PathBuf, PathBuf, PathBuf), String> {
             .send()
             .and_then(reqwest::blocking::Response::error_for_status)
             .map_err(|error| format!("下载更新失败: {error}"))?;
-        let bytes = limited_body(response, limit)?;
-        if bytes.len() as u64 != asset.size {
+        let mut response = response;
+        let total = response.content_length().unwrap_or(asset.size).min(limit);
+        if total != asset.size {
+            return Err("下载文件大小与 Release 清单不符".to_string());
+        }
+        let mut bytes = Vec::with_capacity(total as usize);
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = response
+                .read(&mut buffer)
+                .map_err(|error| format!("下载更新失败: {error}"))?;
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buffer[..read]);
+            if bytes.len() as u64 > limit {
+                return Err("下载文件超过大小限制".to_string());
+            }
+            let received = bytes.len() as u64;
+            if limit == MAX_UPDATE_BYTES {
+                let _ = app.emit(
+                    "hotelradar-update-progress",
+                    serde_json::json!({
+                        "phase": "downloading", "received": received, "total": total,
+                    }),
+                );
+            }
+        }
+        if bytes.is_empty() || bytes.len() as u64 != asset.size {
             return Err("下载文件大小与 Release 清单不符".to_string());
         }
         Ok(bytes)
     };
     let bytes = download(binary_asset, MAX_UPDATE_BYTES)?;
     let signature = download(signature_asset, MAX_SIGNATURE_BYTES)?;
+    let _ = app.emit(
+        "hotelradar-update-progress",
+        serde_json::json!({
+            "phase": "verifying", "received": binary_asset.size, "total": binary_asset.size,
+        }),
+    );
     verify_update(
         &bytes,
         &signature,
@@ -303,9 +337,11 @@ pub async fn install_portable_update(
         return Err("更新已在进行，请勿重复操作".to_string());
     }
     let result = async {
-        let (current, staged, script) = tauri::async_runtime::spawn_blocking(prepare_update)
-            .await
-            .map_err(|error| error.to_string())??;
+        let app_for_download = app.clone();
+        let (current, staged, script) =
+            tauri::async_runtime::spawn_blocking(move || prepare_update(&app_for_download))
+                .await
+                .map_err(|error| error.to_string())??;
         let mut command = Command::new("powershell.exe");
         command
             .args([

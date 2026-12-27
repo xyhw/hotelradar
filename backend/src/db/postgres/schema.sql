@@ -176,6 +176,9 @@ CREATE TABLE IF NOT EXISTS scrape_jobs (
   retry_count           INTEGER NOT NULL DEFAULT 0,
   check_in              TEXT,
   check_out             TEXT,
+  lease_token           TEXT NOT NULL DEFAULT '',
+  lease_expires_at       TIMESTAMPTZ,
+  active_dedupe_key      TEXT,
   observed_at           TIMESTAMPTZ,
   min_price             INTEGER,
   duration_ms           INTEGER,
@@ -202,6 +205,7 @@ CREATE INDEX IF NOT EXISTS idx_job_claim ON scrape_jobs (status, provider_id, cr
 -- 与 Mongo ScrapeJob 的 {parentJobId, jobType} 唯一索引对齐（含 status 条件），
 -- 由 syncPgIndexes 在启动时统一创建，避免与 Mongo partialFilterExpression 语义漂移。
 CREATE INDEX IF NOT EXISTS idx_job_user ON scrape_jobs (user_id);
+-- active_dedupe_key 唯一索引由 migrateAddIndexes / syncPgIndexes 在补列后创建，兼容旧库。
 
 -- ============================================================
 -- 告警

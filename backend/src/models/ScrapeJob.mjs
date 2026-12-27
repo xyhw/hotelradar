@@ -100,6 +100,10 @@ const ScrapeJobSchema = new mongoose.Schema({
   checkIn:  { type: String, default: '' },
   checkOut: { type: String, default: '' },
   retryCount: { type: Number, default: 0 },
+  // 执行租约：防止 worker/桌面端崩溃后任务永久停在 running。
+  leaseToken: { type: String, default: '' },
+  leaseExpiresAt: { type: Date, default: null, index: true },
+  activeDedupeKey: { type: String, default: null },
 }, {
   timestamps: true,
 });
@@ -112,6 +116,15 @@ ScrapeJobSchema.index({ userId: 1, hotelId: 1, queuedAt: -1 });
 ScrapeJobSchema.index({ status: 1, queuedAt: -1 });
 // 消费者拉取索引：按状态+供应商+优先级+入队时间
 ScrapeJobSchema.index({ status: 1, providerId: 1, priority: -1, queuedAt: 1 });
+// 活跃任务去重：同一用户/酒店/类型/日期，只允许一条 queued 或 running。
+ScrapeJobSchema.index(
+  { activeDedupeKey: 1 },
+  {
+    name: 'uq_scrape_job_active_key',
+    unique: true,
+    partialFilterExpression: { activeDedupeKey: { $type: 'string' }, status: { $in: ['queued', 'running'] } },
+  },
+);
 
 // 数据库级去重：同一父任务最多一个活跃 future7d job（queued/running/success）
 ScrapeJobSchema.index(

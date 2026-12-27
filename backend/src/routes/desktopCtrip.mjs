@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Router } from 'express';
 import Joi from 'joi';
 import { authenticate } from '../middleware/auth.mjs';
@@ -8,6 +9,8 @@ import { persistLocalCtripScrape, spawnFuture7dJob, spawnCompetitorJob } from '.
 import { normalizeProviderContext } from '../services/providerCatalog.mjs';
 import { extractCtripHotelId, parseRoomListResponse } from '../lib/ctrip-browser.mjs';
 import { markCtripSessionStatus } from '../services/ctripSessionService.mjs';
+import { SCRAPE_JOB_LEASE_MS } from '../services/scrapeQueue.mjs';
+import { scrapeJobLeaseFilter } from '../services/scrapeJobLease.mjs';
 
 // 采集成功时回写本店坐标（供竞争圈 geo 候选生成）：仅在当前为空且本次采集有效时写入，避免覆盖已有正确坐标。
 async function backfillHotelCoords(model, hotel, lat, lng) {
@@ -53,6 +56,7 @@ const payloadSchema = Joi.object({
     })).required(),
   })).min(1).max(100).allow(null),
   roomList: Joi.object().unknown(true).max(500).allow(null),
+  leaseToken: Joi.string().max(200).allow(''),
 });
 
 const sessionStatusSchema = Joi.object({
@@ -66,6 +70,7 @@ export function createDesktopCtripRouter({ deps = {} } = {}) {
   const monitorModel = deps.monitorModel || MonitorList;
   const recordModel = deps.recordModel || ScrapeRecord;
   const jobModel = deps.jobModel || ScrapeJob;
+  const leaseMs = deps.leaseMs || SCRAPE_JOB_LEASE_MS;
   const persist = deps.persist || persistLocalCtripScrape;
   const auth = deps.authenticate || authenticate;
   const markSession = deps.markSessionStatus || markCtripSessionStatus;
@@ -145,8 +150,14 @@ export function createDesktopCtripRouter({ deps = {} } = {}) {
     try {
       const job = await jobModel.findOneAndUpdate(
         { userId: req.user._id, providerId: 'ctrip', status: 'queued' },
-        { $set: { status: 'running', startedAt: new Date(), errorMessage: '', errorCode: '', errorLayer: '' } },
-        { sort: { priority: -1, queuedAt: 1 }, new: true },
+        { $set: {
+          status: 'running',
+          startedAt: new Date(),
+          leaseToken: randomUUID(),
+          leaseExpiresAt: new Date(Date.now() + leaseMs),
+          errorMessage: '', errorCode: '', errorLayer: '',
+        } },
+        { sort: { priority: -1, queuedAt: 1 }, new: true, skipLocked: true },
       );
       const j = typeof job?.then === 'function' ? await job : job;
       if (!j) return res.json({ ok: true, job: null });
@@ -161,6 +172,8 @@ export function createDesktopCtripRouter({ deps = {} } = {}) {
           checkIn: j.checkIn,
           checkOut: j.checkOut,
           source: j.source,
+          leaseToken: j.leaseToken,
+          leaseExpiresAt: j.leaseExpiresAt,
         },
       });
     } catch (err) { next(err); }
@@ -171,14 +184,24 @@ export function createDesktopCtripRouter({ deps = {} } = {}) {
     try {
       const job = await jobModel.findOne({ _id: req.params.id, userId: req.user._id, providerId: 'ctrip' }).lean();
       if (!job) return res.status(404).json({ error: '任务不存在', code: 'JOB_NOT_FOUND' });
+      if (job.status !== 'running' || !req.body?.leaseToken || req.body.leaseToken !== job.leaseToken ||
+          !job.leaseExpiresAt || new Date(job.leaseExpiresAt) <= new Date()) {
+        return res.status(409).json({ error: '任务租约已失效，请勿回写旧任务结果', code: 'JOB_LEASE_LOST' });
+      }
       const { error, value: payload } = payloadSchema.validate(req.body, { abortEarly: false, stripUnknown: true });
       if (error) return res.status(400).json({ error: '本地采集数据格式无效', details: error.details.map((item) => item.message) });
       if (payload.checkOut <= payload.checkIn) return res.status(400).json({ error: '离店日期必须晚于入住日期' });
+      const detail = new URL(payload.detailUrl);
+      if (detail.hostname !== 'hotels.ctrip.com' || extractCtripHotelId(payload.detailUrl) !== payload.hotelId ||
+          normalizeProviderContext(job).providerHotelId !== payload.hotelId ||
+          (job.checkIn && job.checkIn !== payload.checkIn) || (job.checkOut && job.checkOut !== payload.checkOut)) {
+        return res.status(400).json({ error: '采集酒店或日期与任务不匹配', code: 'JOB_PAYLOAD_MISMATCH' });
+      }
       if (payload.roomList) {
         const parsed = parseRoomListResponse(payload.roomList);
         if (!parsed.ok || !parsed.rooms.length) return res.status(400).json({ error: '未读取到有效房态，请刷新酒店详情页' });
         if (parsed.loginWall) {
-          await jobModel.updateOne({ _id: job._id }, { $set: { status: 'failed', finishedAt: new Date(), errorCode: 'CTRIP_LOGIN_WALL', errorLayer: 'CTRIP', errorMessage: '携程价格需要登录' } });
+          await jobModel.updateOne(scrapeJobLeaseFilter(job), { $set: { status: 'failed', finishedAt: new Date(), leaseToken: '', leaseExpiresAt: null, activeDedupeKey: null, errorCode: 'CTRIP_LOGIN_WALL', errorLayer: 'CTRIP', errorMessage: '携程价格需要登录' } });
           return res.status(409).json({ error: '携程价格需要登录，请重新登录携程', code: 'CTRIP_LOGIN_WALL' });
         }
         payload.rooms = parsed.rooms;
@@ -187,11 +210,14 @@ export function createDesktopCtripRouter({ deps = {} } = {}) {
       }
       const hotel = await monitorModel.findOne({ userId: req.user._id, providerId: 'ctrip', providerHotelId: payload.hotelId }).lean();
       if (!hotel) {
-        await jobModel.updateOne({ _id: job._id }, { $set: { status: 'failed', finishedAt: new Date(), errorCode: 'HOTEL_NOT_MONITORED', errorMessage: '酒店未加入监控' } });
+        await jobModel.updateOne(scrapeJobLeaseFilter(job), { $set: { status: 'failed', finishedAt: new Date(), leaseToken: '', leaseExpiresAt: null, activeDedupeKey: null, errorCode: 'HOTEL_NOT_MONITORED', errorMessage: '酒店未加入监控' } });
         return res.status(409).json({ error: '请先将当前携程酒店加入我的酒店', code: 'HOTEL_NOT_MONITORED' });
       }
       const idempotencyKey = `${req.user._id}:${payload.idempotencyKey}`;
       const existing = await recordModel.findOne({ userId: req.user._id, 'localClient.idempotencyKey': idempotencyKey }).lean();
+      if (job.leaseExpiresAt && new Date(job.leaseExpiresAt) <= new Date()) {
+        return res.status(409).json({ error: '任务租约已过期，请等待队列重新调度', code: 'JOB_LEASE_LOST' });
+      }
       await backfillHotelCoords(monitorModel, hotel, payload.lat, payload.lng);
       const saved = existing || await persist({
         user: req.user,
@@ -202,16 +228,28 @@ export function createDesktopCtripRouter({ deps = {} } = {}) {
         },
       });
       const finishedAt = new Date();
-      await jobModel.updateOne({ _id: job._id }, {
+      const finalized = await jobModel.updateOne({
+        _id: job._id,
+        status: 'running',
+        leaseToken: payload.leaseToken,
+        leaseExpiresAt: { $gt: finishedAt },
+      }, {
         $set: {
           status: 'success',
           finishedAt,
+          leaseToken: '',
+          leaseExpiresAt: null,
+          activeDedupeKey: null,
           scrapeRecordId: saved._id,
           channelUsed: 'DESKTOP_LOCAL',
           channelChain: ['DESKTOP_LOCAL'],
           errorMessage: '', errorCode: '', errorLayer: '',
         },
       });
+      const finalizedCount = finalized?.modifiedCount ?? finalized?.matchedCount ?? 0;
+      if (!finalizedCount) {
+        return res.status(409).json({ error: '任务租约已失效，结果已保存但未关联当前任务', code: 'JOB_LEASE_LOST', recordId: saved._id });
+      }
       // 派生：竞争圈补采 + 未来7天（与云端主采成功后一致，保证三源同构）
       try {
         await spawnCompetitorJob(job, req.user, hotel, saved);
@@ -226,17 +264,24 @@ export function createDesktopCtripRouter({ deps = {} } = {}) {
   // POST /api/desktop/ctrip/jobs/:id/fail —— 采集失败回写
   router.post('/jobs/:id/fail', auth, async (req, res, next) => {
     try {
-      const { errorCode = 'SCRAPE_FAILED', errorLayer = 'DESKTOP', errorMessage = '' } = req.body || {};
+      const { errorCode = 'SCRAPE_FAILED', errorLayer = 'DESKTOP', errorMessage = '', leaseToken = '' } = req.body || {};
       const job = await jobModel.findOne({ _id: req.params.id, userId: req.user._id, providerId: 'ctrip' }).lean();
       if (!job) return res.status(404).json({ error: '任务不存在', code: 'JOB_NOT_FOUND' });
-      await jobModel.updateOne({ _id: job._id }, {
+      if (job.status !== 'running' || !leaseToken || leaseToken !== job.leaseToken ||
+          !job.leaseExpiresAt || new Date(job.leaseExpiresAt) <= new Date()) {
+        return res.status(409).json({ error: '任务租约已失效，请勿回写旧任务状态', code: 'JOB_LEASE_LOST' });
+      }
+      const failedAt = new Date();
+      const markedFailed = await jobModel.updateOne({ _id: job._id, status: 'running', leaseToken, leaseExpiresAt: { $gt: failedAt } }, {
         $set: {
-          status: 'failed', finishedAt: new Date(),
+          status: 'failed', finishedAt: failedAt, leaseToken: '', leaseExpiresAt: null, activeDedupeKey: null,
           errorCode: String(errorCode).slice(0, 40),
           errorLayer: String(errorLayer).slice(0, 20),
           errorMessage: String(errorMessage).slice(0, 500),
         },
       });
+      const markedFailedCount = markedFailed?.modifiedCount ?? markedFailed?.matchedCount ?? markedFailed?.rowCount ?? markedFailed?.nModified ?? markedFailed?.n;
+      if (!markedFailedCount) return res.status(409).json({ error: '任务租约已失效，失败状态未写入', code: 'JOB_LEASE_LOST' });
       res.json({ ok: true });
     } catch (err) { next(err); }
   });

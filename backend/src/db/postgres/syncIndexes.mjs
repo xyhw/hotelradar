@@ -31,7 +31,7 @@ function sqlLiteral(v) {
   return `'${String(v).replace(/'/g, "''")}'`;
 }
 
-function whereFromPartial(expr) {
+export function whereFromPartial(expr) {
   if (!expr || typeof expr !== 'object') return '';
   const parts = [];
   for (const [k, v] of Object.entries(expr)) {
@@ -39,6 +39,9 @@ function whereFromPartial(expr) {
       parts.push(`"${snake(k)}" IN (${v.$in.map(sqlLiteral).join(', ')})`);
     } else if (v && typeof v === 'object' && '$ne' in v) {
       parts.push(`"${snake(k)}" <> ${sqlLiteral(v.$ne)}`);
+    } else if (v && typeof v === 'object' && v.$type === 'string') {
+      // Scalar text columns: Mongo's string-only partial index excludes SQL NULL.
+      parts.push(`"${snake(k)}" IS NOT NULL`);
     } else {
       parts.push(`"${snake(k)}" = ${sqlLiteral(v)}`);
     }
@@ -81,7 +84,7 @@ export async function syncPgIndexes() {
       const cols = rawKeys.map(snake);
       if (!cols.length) continue;
       const partial = opts.partialFilterExpression || null;
-      const iname = idxName(table, cols, partial);
+      const iname = opts.name || idxName(table, cols, partial);
       const sql = `CREATE UNIQUE INDEX IF NOT EXISTS "${iname}" ON "${table}" (${cols.map((c) => `"${c}"`).join(', ')})${whereFromPartial(partial)}`;
       try {
         await query(sql);

@@ -16,6 +16,8 @@ async function withServer(router, callback) {
 
 const roomList = { data: { saleRoomMap: { sale: { physicalRoomId: 'r1', bookingStatusInfo: { remainRoomQuantity: 3 }, priceInfo: { price: 399 } } }, physicRoomMap: { r1: { id: 'r1', name: '大床房' } } } };
 const payload = { idempotencyKey: 'test-key-1234567890', clientInstanceId: 'windows-test', clientVersion: '0.1.0', parserVersion: 'v1', hotelId: '123', hotelName: '测试酒店', detailUrl: 'https://hotels.ctrip.com/hotels/123.html', checkIn: '2026-12-15', checkOut: '2026-12-16', scrapedAt: '2026-12-13T08:00:00.000Z', roomList };
+const queuedJob = { _id: 'job-1', userId: 'user1', providerId: 'ctrip', hotelId: 'ctrip:123', hotelName: '测试酒店', source: 'competitor_add', status: 'queued', leaseToken: '', leaseExpiresAt: null };
+function queryResult(value) { return { lean: async () => value, sort() { return this; } }; }
 
 function deps(overrides = {}) {
   return {
@@ -26,6 +28,45 @@ function deps(overrides = {}) {
     ...overrides,
   };
 }
+
+test('claims Ctrip job with lease and orders by priority', async () => {
+  let claim = null
+  const injected = deps({
+    leaseMs: 120000,
+    jobModel: {
+      findOneAndUpdate: (filter, update, options) => {
+        claim = { filter, update, options }
+        return Promise.resolve({ ...queuedJob, status: 'running', leaseToken: update.$set.leaseToken, leaseExpiresAt: update.$set.leaseExpiresAt })
+      },
+    },
+  })
+  await withServer(createDesktopCtripRouter({ deps: injected }), async (base) => {
+    const response = await fetch(`${base}/api/desktop/ctrip/jobs/claim`, { method: 'POST' })
+    const body = await response.json()
+    assert.equal(response.status, 200)
+    assert.equal(body.job.jobId, 'job-1')
+    assert.ok(body.job.leaseToken)
+    assert.ok(body.job.leaseExpiresAt)
+  })
+  assert.deepEqual(claim.filter, { userId: 'user1', providerId: 'ctrip', status: 'queued' })
+  assert.deepEqual(claim.options.sort, { priority: -1, queuedAt: 1 })
+  assert.equal(claim.update.$set.status, 'running')
+  assert.ok(claim.update.$set.leaseExpiresAt > new Date())
+})
+
+test('rejects Ctrip job completion when lease token is missing or stale', async () => {
+  const runningJob = { ...queuedJob, status: 'running', leaseToken: 'current-token', leaseExpiresAt: new Date(Date.now() + 60000) }
+  const injected = deps({
+    jobModel: { findOne: () => queryResult(runningJob) },
+  })
+  await withServer(createDesktopCtripRouter({ deps: injected }), async (base) => {
+    const response = await fetch(`${base}/api/desktop/ctrip/jobs/job-1/complete`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
+    })
+    assert.equal(response.status, 409)
+    assert.equal((await response.json()).code, 'JOB_LEASE_LOST')
+  })
+})
 
 test('accepts local room response and persists normalized snapshot', async () => {
   await withServer(createDesktopCtripRouter({ deps: deps() }), async (base) => {

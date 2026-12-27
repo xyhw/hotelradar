@@ -138,6 +138,15 @@ describe('unified scrape queue model contract', () => {
     assert.deepEqual(job.targetScrapeRecordIds, []);
   });
 
+  it('enforces a unique partial index for active task dedupe keys', () => {
+    const match = ScrapeJob.schema.indexes().find(([fields, options]) => fields.activeDedupeKey === 1 && options?.unique);
+    assert.ok(match);
+    assert.equal(match[1].name, 'uq_scrape_job_active_key');
+    assert.deepEqual(match[1].partialFilterExpression, {
+      activeDedupeKey: { $type: 'string' }, status: { $in: ['queued', 'running'] },
+    });
+  });
+
   it('enforces a unique partial index for active future7d jobs per parent', () => {
     const indices = ScrapeJob.schema.indexes();
     const match = indices.find(([fields, options]) =>

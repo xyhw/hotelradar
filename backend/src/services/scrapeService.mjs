@@ -1,6 +1,7 @@
 // src/services/scrapeService.mjs - 采集引擎封装（独立运行，不依赖 jjhotel skill）
 import ScrapeRecord from '../models/ScrapeRecord.mjs';
 import ScrapeJob from '../models/ScrapeJob.mjs';
+import { assertScrapeJobLease, updateLeasedScrapeJob } from './scrapeJobLease.mjs';
 import MonitorList from '../models/MonitorList.mjs';
 import { checkScrapeWindowAsync, getScrapeBusinessDate } from '../utils/scheduleHelper.mjs';
 import { checkAlerts, checkCompareAlerts } from './alertService.mjs';
@@ -989,6 +990,7 @@ async function collectCompetitorPrices(user, hotel, savedRecord, snapshot, optio
       competitorResults.push(outcome);
     }
 
+    if (options.job) await assertScrapeJobLease(ScrapeJob, options.job);
     // v2.0：竞对落库（同日 upsert）——有 rooms 才落库，跨日自然形成走势序列
     for (const n of nearby) {
       const compHotelId = String(n.hotelId || '');
@@ -1034,7 +1036,9 @@ async function collectCompetitorPrices(user, hotel, savedRecord, snapshot, optio
       }
     }
 
-    if (options.jobId) {
+    if (options.job) {
+      await updateLeasedScrapeJob(ScrapeJob, options.job, { competitorResults });
+    } else if (options.jobId) {
       await ScrapeJob.findByIdAndUpdate(options.jobId, { competitorResults });
     }
 
@@ -1168,7 +1172,7 @@ async function collectCompetitorPrices(user, hotel, savedRecord, snapshot, optio
   }
 }
 
-async function fetchHotelSnapshot(hotel, { manual, checkIn, checkOut, jobIds = [] }) {
+async function fetchHotelSnapshot(hotel, { manual, checkIn, checkOut, jobs = [] }) {
   const scraper = await getScraper();
   const hotelCtx = normalizeProviderContext(hotel);
   const maxAttempts = manual ? 1 : Math.max(1, SCHEDULER_RETRY_MAX + 1);
@@ -1230,7 +1234,7 @@ async function fetchHotelSnapshot(hotel, { manual, checkIn, checkOut, jobIds = [
 
       if (!canRetry) throw fetchErr;
 
-      await Promise.all(jobIds.map((jobId) => ScrapeJob.findByIdAndUpdate(jobId, {
+      await Promise.all(jobs.map((job) => updateLeasedScrapeJob(ScrapeJob, job, {
         retryCount: attempt,
         errorCode: code,
         errorMessage: `[retry-${attempt}] ${fetchErr?.message || String(fetchErr)}`,
@@ -1307,6 +1311,7 @@ export function buildRoomsStats(rawRooms) {
 }
 
 async function persistSuccessfulScrape({ user, hotel, job, data, fetchRetryUsed, today, checkIn, checkOut, manual: _manual, markJobSuccess = true, spawnChildren = true }) {
+  await assertScrapeJobLease(ScrapeJob, job);
   const hotelCtx = normalizeProviderContext(hotel);
   const { rooms, minPrice, avgPrice, maxPrice, soldOutRate } = buildRoomsStats(data.rooms || []);
 
@@ -1463,9 +1468,12 @@ async function persistSuccessfulScrape({ user, hotel, job, data, fetchRetryUsed,
 
   if (markJobSuccess) {
     const finishedAt = new Date();
-    await ScrapeJob.findByIdAndUpdate(job._id, {
+    await updateLeasedScrapeJob(ScrapeJob, job, {
       status: 'success',
       finishedAt,
+      leaseToken: '',
+      leaseExpiresAt: null,
+      activeDedupeKey: null,
       durationMs: safeDurationMs(finishedAt, job.queuedAt),
       scrapeDurationMs: safeDurationMs(finishedAt, job.startedAt),
       scrapeRecordId: saved._id,
@@ -1679,7 +1687,7 @@ export async function executeMainJob(job) {
   if (!data) {
     ({ data, fetchRetryUsed } = await fetchHotelSnapshot(
       { ...seedHotel, hotelId: seedHotel.hotelId },
-      { manual, checkIn: today, checkOut, jobIds: [job._id] },
+      { manual, checkIn: today, checkOut, jobs: [job] },
     ));
   }
 
@@ -1706,9 +1714,12 @@ export async function executeMainJob(job) {
 
   // 共享主采只生成一条主 job；记录第一条 ScrapeRecord 作为摘要
   const finishedAt = new Date();
-  await ScrapeJob.findByIdAndUpdate(job._id, {
+  await updateLeasedScrapeJob(ScrapeJob, job, {
     status: 'success',
     finishedAt,
+    leaseToken: '',
+    leaseExpiresAt: null,
+    activeDedupeKey: null,
     durationMs: safeDurationMs(finishedAt, job.queuedAt),
     scrapeRecordId: persisted[0]?.saved?._id || null,
     retryCount: fetchRetryUsed,
@@ -1762,7 +1773,7 @@ export async function executeCompetitorJob(job) {
     { ...hotel, hotelId: hotel.hotelId },
     savedRecord,
     {},
-    { competitorHotelIds: job.competitorHotelIds || [], jobId: job._id },
+    { competitorHotelIds: job.competitorHotelIds || [], jobId: job._id, job },
   );
 
   // 竞对补采完成 → 统一触发采集播报（此时 nearby 已回填实时价，播报含竞对比较）
@@ -1781,6 +1792,7 @@ export async function executeFuture7dJob(job) {
   const today = job.checkIn || dayjs().format('YYYY-MM-DD');
   const scraper = await getScraper();
   const futurePrices = await collectFuture7d(scraper, { ...hotel, hotelId: hotel.hotelId }, today);
+  await assertScrapeJobLease(ScrapeJob, job);
 
   // 归一化目标集合：targetScrapeRecordIds → targetScrapeRecordId → parentJob.scrapeRecordId
   const parentJob = job.parentJobId ? await ScrapeJob.findById(job.parentJobId).lean() : null;
@@ -1808,7 +1820,7 @@ export async function executeFuture7dJob(job) {
   }
 
   // 保存统计字段
-  await ScrapeJob.findByIdAndUpdate(job._id, {
+  await updateLeasedScrapeJob(ScrapeJob, job, {
     writeSuccessCount: successCount,
     writeFailureCount: failureCount,
     writeErrors: errors,

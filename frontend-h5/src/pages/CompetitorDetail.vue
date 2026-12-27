@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 竞对下钻详情页：一切数据 vs 我的酒店；无"添加到监控"入口（硬边界）
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { getCompetitorCompare } from '../services/monitor'
 import { usePlanGate } from '../composables/usePlanGate'
@@ -19,13 +19,14 @@ const compId = computed(() => String(route.params.competitorHotelId))
 
 let requestSeqCounter = 0
 
-onMounted(async () => {
-  loadPlanGate()
+async function loadCompetitorDetail() {
   if (!hotelId.value || !compId.value) {
     router.replace('/circle')
     return
   }
   const requestSeq = ++requestSeqCounter
+  loading.value = true
+  data.value = null
   try {
     const res = await getCompetitorCompare(hotelId.value, compId.value)
     if (requestSeq !== requestSeqCounter) return
@@ -40,6 +41,15 @@ onMounted(async () => {
   } finally {
     if (requestSeq === requestSeqCounter) loading.value = false
   }
+}
+
+onMounted(() => {
+  loadPlanGate()
+  void loadCompetitorDetail()
+})
+
+watch([hotelId, compId], () => {
+  void loadCompetitorDetail()
 })
 
 // 双曲线走势：竞对（实线）+ 我（虚线），统一归一化

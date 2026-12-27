@@ -3,14 +3,18 @@
 // 生产者调用 enqueueScrapeJob 入队；消费者 startScrapeQueueConsumer 启动循环拉取。
 // 执行器（_dispatchJob）按 jobType 路由到 scrapeService 的执行函数（动态 import 避免循环依赖）。
 
+import { randomUUID } from 'node:crypto';
 import ScrapeJob from '../models/ScrapeJob.mjs';
 import { normalizeProviderContext } from './providerCatalog.mjs';
 import { recordScrapeFailureBackoff } from './scrapeBackoff.mjs';
 import { getActiveProfileUserId } from '../lib/ctrip-browser.mjs';
+import { scrapeJobLeaseFilter, updateLeasedScrapeJob } from './scrapeJobLease.mjs';
 
 // 消费者配置
 const POLL_MS = Math.max(500, Number(process.env.SCRAPE_QUEUE_POLL_MS || 2000));
 const MAX_RETRIES = Math.max(0, Number(process.env.SCRAPE_QUEUE_MAX_RETRIES || process.env.SCHEDULER_RETRY_MAX || 0));
+export const SCRAPE_JOB_LEASE_MS = Math.max(60_000, Number(process.env.SCRAPE_JOB_LEASE_MS || 15 * 60_000));
+const DEDUPE_ACTIVE_STATUSES = ['queued', 'running'];
 const CONCURRENCY = {
   jinjiang: Math.max(1, Number(process.env.SCRAPE_QUEUE_CONCURRENCY_JINJIANG || 1)),
   huazhu: Math.max(1, Number(process.env.SCRAPE_QUEUE_CONCURRENCY_HUAZHU || 1)),
@@ -92,24 +96,74 @@ function rejectTestHotelPayload(payload = {}) {
   return TEST_HOTEL_ID_PATTERN.test(hotelId);
 }
 
+export function scrapeJobDedupeKey(payload = {}) {
+  const userId = String(payload.userId || '').trim();
+  const hotelId = String(payload.hotelId || '').trim();
+  const jobType = String(payload.jobType || 'main').trim();
+  const checkIn = String(payload.checkIn || '').trim();
+  const checkOut = String(payload.checkOut || '').trim();
+  if (!userId || !hotelId || !checkIn || !checkOut) return '';
+  // Derived jobs write to a specific parent's records; never merge different writeback targets.
+  const target = jobType === 'main' ? '' : `|${payload.parentJobId || ''}|${payload.targetScrapeRecordId || ''}`;
+  return `${userId}|${hotelId}|${jobType}|${checkIn}|${checkOut}${target}`;
+}
+
 export async function enqueueScrapeJob(payload) {
   if (rejectTestHotelPayload(payload)) {
     throw new Error(`test_hotel_rejected:${String(payload?.hotelId || payload?.hotel?.hotelId || '')}`);
   }
-  const job = await ScrapeJob.create({
+  const normalized = {
     status: 'queued',
     jobType: 'main',
     providerId: '',
     priority: 0,
-    // PG 适配层不套用 Mongoose schema 默认值，显式写入入队时间，
-    // 否则 queued_at 为 NULL，后续 durationMs = finishedAt - null 会变成 epoch 毫秒(>2^31) 撑爆 INTEGER。
     queuedAt: new Date(),
     ...payload,
-  });
-  // 立即触发一次轮询，减少等待
+  };
+  normalized.activeDedupeKey = scrapeJobDedupeKey(normalized) || null;
+  const dedupeKey = normalized.activeDedupeKey;
+  const dedupeQuery = dedupeKey ? {
+    status: { $in: DEDUPE_ACTIVE_STATUSES },
+    $or: [
+      { activeDedupeKey: dedupeKey },
+      {
+        userId: normalized.userId,
+        hotelId: normalized.hotelId,
+        jobType: normalized.jobType,
+        checkIn: normalized.checkIn || '',
+        checkOut: normalized.checkOut || '',
+        ...(normalized.jobType === 'main' ? {} : { parentJobId: normalized.parentJobId || null }),
+      },
+    ],
+  } : null;
+  const existing = dedupeQuery
+    ? await ScrapeJob.findOne(dedupeQuery).sort({ priority: -1, queuedAt: 1 }).lean()
+    : null;
+  if (existing) {
+    if (!existing.activeDedupeKey) {
+      await ScrapeJob.updateOne(
+        { _id: existing._id, status: { $in: DEDUPE_ACTIVE_STATUSES } },
+        { $set: { activeDedupeKey: dedupeKey } },
+      ).catch(() => {});
+    }
+    return existing;
+  }
+
+  let job;
+  try {
+    job = await ScrapeJob.create(normalized);
+  } catch (err) {
+    if ((err?.code !== 11000 && err?.code !== '23505') || !dedupeQuery) throw err;
+    const winner = await ScrapeJob.findOne(dedupeQuery).sort({ priority: -1, queuedAt: 1 }).lean();
+    if (winner) return winner;
+    // A stale contender may have won while the prior row became terminal; the new insert is now safe.
+    if (await ScrapeJob.exists({ activeDedupeKey: dedupeKey, status: { $in: DEDUPE_ACTIVE_STATUSES } })) throw err;
+    job = await ScrapeJob.create(normalized);
+  }
   _schedulePoll();
   return job;
 }
+
 
 /**
  * 主采成功后派生竞争圈采集 job（1 个 job 采 3 家）
@@ -219,7 +273,51 @@ function _schedulePoll() {
   }, POLL_MS);
 }
 
+export async function recoverExpiredScrapeJobs(now = new Date()) {
+  const legacyExpiry = new Date(now.getTime() - SCRAPE_JOB_LEASE_MS);
+  const stale = await ScrapeJob.find({
+    status: 'running',
+    $or: [
+      { leaseExpiresAt: { $lte: now } },
+      { leaseExpiresAt: null, startedAt: { $lte: legacyExpiry } },
+    ],
+  }).limit(200).lean();
+  let recovered = 0;
+  for (const job of stale) {
+    const retryCount = Number(job.retryCount || 0);
+    const { isScrapeJobExpired } = await import('./scrapeService.mjs');
+    const expired = String(job.errorCode || '').toUpperCase() === 'EXPIRED' || isScrapeJobExpired(job);
+    const desktopJob = job.providerId === 'ctrip';
+    const nextStatus = !expired && (desktopJob || retryCount < MAX_RETRIES) ? 'queued' : 'failed';
+    const errorMessage = expired
+      ? (job.errorMessage || '任务已过期')
+      : '执行租约超时，任务已回收';
+    const updated = await ScrapeJob.findOneAndUpdate(
+      { _id: job._id, status: 'running', leaseToken: job.leaseToken || (job.leaseToken == null ? null : ''), $or: [
+        { leaseExpiresAt: { $lte: now } },
+        { leaseExpiresAt: null, startedAt: { $lte: legacyExpiry } },
+      ] },
+      { $set: {
+        status: nextStatus,
+        startedAt: null,
+        finishedAt: nextStatus === 'failed' ? now : null,
+        leaseToken: '',
+        leaseExpiresAt: null,
+        activeDedupeKey: nextStatus === 'queued' ? (job.activeDedupeKey || null) : null,
+        retryCount: nextStatus === 'queued' ? retryCount + 1 : retryCount,
+        errorCode: expired ? (job.errorCode || 'EXPIRED') : 'LEASE_EXPIRED',
+        errorLayer: 'QUEUE',
+        errorMessage,
+      } },
+      { new: true },
+    );
+    if (updated) recovered += 1;
+  }
+  return recovered;
+}
+
 async function _pollOnce() {
+  await recoverExpiredScrapeJobs();
   // 兼容历史 queued job：providerId 缺失时按 hotelId 前缀回填后再消费（ctrip: > huazhu: > jinjiang 兔底）
   // 用普通 $set 分三步回填（兼容 PG 适配层；聚合管道更新仅在 Mongo 可用）。
   try {
@@ -290,6 +388,8 @@ export async function _claimNextJob(providerId) {
         $set: {
           status: 'running',
           startedAt: new Date(),
+          leaseToken: randomUUID(),
+          leaseExpiresAt: new Date(Date.now() + SCRAPE_JOB_LEASE_MS),
           errorMessage: '',
           errorCode: '',
           errorLayer: '',
@@ -298,7 +398,7 @@ export async function _claimNextJob(providerId) {
           cooldownHit: false,
         },
       },
-      { sort: { priority: -1, queuedAt: 1 }, new: true },
+      { sort: { priority: -1, queuedAt: 1 }, new: true, skipLocked: true },
     );
     // 生产 mongoose 返回 Query（需 exec），测试桩直接返回 Promise
     return typeof q?.exec === 'function' ? q.exec() : q;
@@ -316,9 +416,19 @@ export async function _claimNextJob(providerId) {
 
 function _runJob(providerKey, job) {
   const active = _activeSet(providerKey);
+  const heartbeatMs = Math.max(15_000, Math.floor(SCRAPE_JOB_LEASE_MS / 3));
+  const heartbeat = setInterval(() => {
+    if (!job.leaseToken) return;
+    const leaseExpiresAt = new Date(Date.now() + SCRAPE_JOB_LEASE_MS);
+    ScrapeJob.updateOne(
+      scrapeJobLeaseFilter(job),
+      { $set: { leaseExpiresAt } },
+    ).catch((err) => console.warn(`[queue] job ${job._id} 租约续期失败:`, err?.message || err));
+  }, heartbeatMs);
+  heartbeat.unref?.();
   const promise = _executeJob(job).catch((err) => {
     console.error(`[queue] job ${job._id} 执行异常:`, err?.message || err);
-  });
+  }).finally(() => clearInterval(heartbeat));
   active.add(promise);
   promise.finally(() => {
     active.delete(promise);
@@ -354,6 +464,7 @@ async function _executeJob(job) {
     }
     _notifyCompletion(job._id, { status: 'success' });
   } catch (err) {
+    if (err?.code === 'JOB_LEASE_LOST') return;
     // 过期任务不重试（重试也不会变新鲜），直接终态
     if (String(err?.code || '').toUpperCase() === 'EXPIRED' || String(err?.message || '').includes('expired_queued_job')) {
       await _markJobFailed(job, err);
@@ -391,10 +502,13 @@ async function _executeJob(job) {
         .catch((e) => console.error('[queue] 可疑失败计数异常:', e?.message || e));
     }
     if (Number(job.retryCount || 0) < MAX_RETRIES) {
-      await ScrapeJob.findByIdAndUpdate(job._id, {
+      await updateLeasedScrapeJob(ScrapeJob, job, {
         status: 'queued',
         startedAt: null,
         finishedAt: null,
+        leaseToken: '',
+        leaseExpiresAt: null,
+        activeDedupeKey: job.activeDedupeKey || null,
         retryCount: Number(job.retryCount || 0) + 1,
         errorMessage: err?.message || String(err),
       });
@@ -408,9 +522,12 @@ async function _executeJob(job) {
 
 async function _markDerivedJobSuccess(job) {
   const finishedAt = new Date();
-  await ScrapeJob.findByIdAndUpdate(job._id, {
+  await updateLeasedScrapeJob(ScrapeJob, job, {
     status: 'success',
     finishedAt,
+    leaseToken: '',
+    leaseExpiresAt: null,
+    activeDedupeKey: null,
     durationMs: safeDurationMs(finishedAt, job.queuedAt),
     scrapeDurationMs: safeDurationMs(finishedAt, job.startedAt),
     errorMessage: '',
@@ -428,9 +545,12 @@ async function _markJobFailed(job, err) {
   const channelChain = Array.isArray(err?.channelChain) ? err.channelChain.map((x) => String(x).toUpperCase()) : [];
   const cooldownHit = err?.cooldownHit === true;
   console.error(`[queue] job ${job._id} (${job.jobType}/${job.hotelName}) 失败: ${errorMessage} (code=${errorCode})`);
-  await ScrapeJob.findByIdAndUpdate(job._id, {
+  await updateLeasedScrapeJob(ScrapeJob, job, {
     status: 'failed',
     finishedAt: new Date(),
+    leaseToken: '',
+    leaseExpiresAt: null,
+    activeDedupeKey: null,
     scrapeDurationMs: safeDurationMs(new Date(), job.startedAt),
     errorMessage,
     errorCode,
@@ -438,7 +558,7 @@ async function _markJobFailed(job, err) {
     channelUsed,
     channelChain,
     cooldownHit,
-  }).catch(() => {});
+  });
 
   // P1-d 失败退避：主采失败且白名单码 → 推后该酒店调度资格（fire-and-forget，不阻塞失败链路）
   if (job.jobType === 'main') {

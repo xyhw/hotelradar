@@ -51,8 +51,8 @@
 
         <div v-if="pendingCompetitors.length" class="pending-competitors">
           <div v-for="hotel in pendingCompetitors" :key="hotel.hotelId" class="pending-competitor">
-            <span>{{ hotel.name || hotel.hotelName || hotel.hotelId }}</span>
-            <span class="count-tag">已加入 · 等待采集价格</span>
+            <button type="button" class="pending-name" @click="goDetail(String(hotel.hotelId))">{{ hotel.name || hotel.hotelName || hotel.hotelId }} <span>查看详情 ›</span></button>
+            <span class="pending-actions"><span class="count-tag">已加入 · 等待采集价格</span><button v-if="desktop && isCtrip" type="button" class="pending-collect" :disabled="collectingCompetitorId === String(hotel.hotelId)" @click="collectCompetitor(hotel)">{{ collectingCompetitorId === String(hotel.hotelId) ? '入队中…' : '立即采集' }}</button></span>
           </div>
         </div>
 
@@ -157,8 +157,12 @@
 // 竞争圈页：以当前选中的主酒店为中心，展示收益盯盘概览、对标矩阵与动态
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { showToast } from 'vant'
 import { getMonitorList } from '../services/hotels'
-import { getCompare } from '../services/monitor'
+import { isDesktopApp, cloudApiBase, saveUploadSettings } from '../services/desktop'
+import { getStoredAuthToken, getStoredUserId, saveUserId } from '../../../shared/authToken.mjs'
+import http from '../services/http'
+import { getCompare, triggerRefresh } from '../services/monitor'
 import type { CompareMatrixRow, CompetitorEvent } from '../services/monitor'
 import { currentHotelId as globalHotelId, setCurrentHotelId } from '../store/hotelContext'
 import CompetitorOverviewList, { type CompetitorRevenueItem } from '../components/CompetitorOverviewList.vue'
@@ -174,6 +178,8 @@ const currentHotelId = ref(globalHotelId.value || '')
 const showPicker = ref(false)
 const compareData = ref<Awaited<ReturnType<typeof getCompare>> | null>(null)
 let detailRequestSeq = 0
+const desktop = isDesktopApp()
+const collectingCompetitorId = ref('')
 
 // 当前选中的主酒店对象
 const currentHotel = computed(() => {
@@ -271,6 +277,27 @@ function goDetail(hotelId: string) {
   router.push({ path: `/circle/competitor/${encodeURIComponent(hotelId)}`, query: { h: currentHotelId.value } })
 }
 
+async function collectCompetitor(hotel: any) {
+  const hotelId = String(hotel?.hotelId || '')
+  const providerHotelId = String(hotel?.providerHotelId || hotelId.replace(/^ctrip:/i, ''))
+  if (!/^\d+$/.test(providerHotelId)) {
+    showToast('该竞对缺少有效的携程酒店 ID')
+    return
+  }
+  collectingCompetitorId.value = hotelId
+  try {
+    const userId = getStoredUserId() || String((await http.get('/api/auth/me')).data?._id || '')
+    if (userId) saveUserId(userId)
+    await saveUploadSettings(cloudApiBase(), getStoredAuthToken() || '', userId)
+    await triggerRefresh(hotelId)
+    showToast('竞对采集已入队，请保持桌面端运行；携程窗口关闭后自动执行')
+  } catch (error: any) {
+    showToast(error?.message || '竞对采集入队失败')
+  } finally {
+    collectingCompetitorId.value = ''
+  }
+}
+
 function selectHotel(hotelId: string) {
   if (currentHotelId.value === hotelId) {
     showPicker.value = false
@@ -362,7 +389,12 @@ onMounted(async () => {
 }
 
 .pending-competitors { display: grid; gap: 10px; margin-top: 12px; }
-.pending-competitor { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding: 12px; border: 1px solid var(--surface-border); border-radius: 8px; }
+.pending-competitor { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 12px; border: 1px solid var(--surface-border); border-radius: 8px; }
+.pending-name { padding: 0; border: 0; color: inherit; background: transparent; text-align: left; font: inherit; cursor: pointer; }
+.pending-name span { margin-left: 6px; color: var(--accent-primary); font-size: 12px; }
+.pending-actions { display: flex; align-items: center; gap: 10px; }
+.pending-collect { padding: 5px 9px; border: 1px solid var(--accent-primary); border-radius: 7px; color: var(--accent-primary); background: #fff; font-size: 12px; cursor: pointer; }
+.pending-collect:disabled { opacity: .6; cursor: wait; }
 
 .no-comp-box {
   display: flex;

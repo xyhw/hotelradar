@@ -439,7 +439,7 @@ export function createModel(table, opts = {}) {
         const orderBy = buildOrderBy(o?.sort);
         const res = await query(
           `UPDATE "${table}" SET ${setSql} WHERE ctid = (
-             SELECT ctid FROM "${table}" WHERE ${sql}${orderBy} LIMIT 1
+             SELECT ctid FROM "${table}" WHERE ${sql}${orderBy} LIMIT 1 FOR UPDATE${o.skipLocked ? ' SKIP LOCKED' : ''}
            ) RETURNING *`,
           [...setParams, ...values],
         );

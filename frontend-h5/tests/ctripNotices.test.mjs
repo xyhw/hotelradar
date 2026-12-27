@@ -9,7 +9,7 @@ const portableUpdater = readFileSync(new URL('../src/services/portableUpdate.mjs
 const hotelParser = readFileSync(new URL('../../shared/ctripHotel.mjs', import.meta.url), 'utf8')
 
 test('desktop update command uses portable updater module', () => {
-  assert.match(app, /createPortableUpdater\(update/)
+  assert.match(app, /createPortableUpdater\(\s*update\s*,/)
   assert.match(portableUpdater, /install_portable_update/)
   assert.match(portableUpdater, /检查更新/)
 })
@@ -31,7 +31,7 @@ test('在采集页直接显示的提醒不缓存到下次访问', () => {
 
 test('携程酒店添加框使用严格的共享详情链接解析器', () => {
   assert.ok(page.includes('extractCtripHotelId(ctripLink.value)'))
-  assert.match(page, /搜索并添加酒店到「我的酒店」/)
+  assert.match(page, /搜索添加我的酒店/)
   assert.ok(hotelParser.includes('hotel-detail-'))
   assert.ok(hotelParser.includes("url.hostname.toLowerCase() !== 'hotels.ctrip.com'"))
   assert.equal(extractCtripHotelId('http://hotels.ctrip.com/hotel/132615689.html?cityid=350'), '132615689')

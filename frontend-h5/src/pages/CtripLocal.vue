@@ -14,69 +14,61 @@
       <button class="notice-close" type="button" @click="notice = ''">×</button>
     </div>
     <section class="local-hero">
-      <div class="eyebrow">本地采集中心</div>
       <h1>本地携程采集</h1>
       <div v-if="desktop" class="ctrip-account-card" :class="'is-' + ctripSession.tone">
-        <div class="account-copy">
-          <span class="dot"></span>
-          <div><strong>{{ ctripSession.title }}</strong><small>{{ ctripSession.text }}</small></div>
-        </div>
-        <button v-if="ctripSession.status !== 'active'" type="button" :disabled="opening" @click="openBrowser">
-          {{ ctripSession.status === 'expired' ? '重新登录' : '登录携程' }}
+        <span class="dot"></span>
+        <strong>{{ ctripSession.title }}</strong>
+      </div>
+      <div v-if="desktop" class="local-actions">
+        <button class="browser-button" type="button" :disabled="opening" @click="openBrowser">
+          <span class="browser-icon" aria-hidden="true">↗</span>
+          <strong>{{ opening ? '正在打开…' : (ctripSession.status === 'active' ? '打开携程采集' : '登录携程') }}</strong>
+        </button>
+        <button class="browser-button secondary" type="button" :disabled="opening" @click="openOwnHotelSearch">
+          <span class="browser-icon" aria-hidden="true">＋</span>
+          <strong>搜索添加我的酒店</strong>
         </button>
       </div>
-      <p>登录和酒店操作共用一个携程浏览器窗口。先登录携程账号，再按需要采集价格或添加酒店。</p>
-      <ol class="hero-steps">
-        <li><span>1</span>打开携程浏览器并登录携程账号（绑定登录态）</li>
-        <li><span>2</span>在携程窗口搜索并打开目标酒店详情页</li>
-        <li><span>3</span>回到本店页点「采集当前酒店」（需先在「我的酒店」添加本店）</li>
-      </ol>
-      <button v-if="desktop" class="browser-button" type="button" :disabled="opening" @click="openBrowser">
-        <span class="browser-icon" aria-hidden="true">↗</span>
-        <span><strong>{{ opening ? '正在打开…' : (ctripSession.status === 'active' ? '打开携程浏览器采集价格' : '打开携程浏览器登录携程') }}</strong><small>{{ ctripSession.status === 'active' ? '登录状态有效，可打开已添加酒店采集价格' : '登录后即可添加酒店和采集价格' }}</small></span>
-      </button>
-      <button v-if="desktop" class="browser-button" type="button" :disabled="opening" @click="openOwnHotelSearch">
-        <span class="browser-icon" aria-hidden="true">＋</span>
-        <span><strong>搜索并添加酒店到「我的酒店」</strong><small>打开酒店详情页后点右下角「加入我的酒店」</small></span>
-      </button>
-      <form v-if="desktop" class="settings-form" @submit.prevent="addCtripHotel">
-        <label>添加携程酒店到「我的酒店」（支持详情页链接或酒店 ID）<input v-model.trim="ctripLink" placeholder="粘贴携程酒店详情页链接，或输入酒店 ID" /></label>
-        <button type="submit" :disabled="addingCtrip">{{ addingCtrip ? '添加中…' : '添加并打开' }}</button>
-      </form>
+      <details v-if="desktop" class="add-by-id">
+        <summary>通过携程链接或酒店 ID 添加</summary>
+        <form class="settings-form" @submit.prevent="addCtripHotel">
+          <input v-model.trim="ctripLink" aria-label="携程酒店详情链接或酒店 ID" placeholder="粘贴携程酒店详情页链接，或输入酒店 ID" />
+          <button type="submit" :disabled="addingCtrip">{{ addingCtrip ? '添加中…' : '添加并打开' }}</button>
+        </form>
+      </details>
       <div v-else class="mobile-notice">请使用 Windows 桌面软件执行携程本地采集；你仍可在手机端查看已同步的酒店数据。</div>
     </section>
 
     <section v-if="desktop" class="sync-card">
       <div class="sync-head">
-        <strong>本地数据同步</strong>
-        <span class="sync-time">{{ stats.lastSyncText }}</span>
+        <strong>本地同步</strong>
+        <div class="sync-stats">
+          <span class="chip chip-ok">已同步 {{ stats.synced }}</span>
+          <span class="chip chip-pending">待同步 {{ stats.pending }}</span>
+          <span class="chip" :class="stats.failed ? 'chip-fail' : 'chip-ok'">{{ stats.failed ? `失败 ${stats.failed}` : '同步正常' }}</span>
+        </div>
+        <button class="sync-btn" type="button" :disabled="syncing" @click="doSync">{{ syncing ? '同步中…' : '立即同步' }}</button>
       </div>
-      <div class="sync-stats">
-        <span class="chip chip-ok">已同步 {{ stats.synced }}</span>
-        <span class="chip chip-pending">待同步 {{ stats.pending }}</span>
-        <span class="chip chip-fail">失败 {{ stats.failed }}</span>
-      </div>
-      <p class="sync-tip">采集会先保存到本地，再自动上传云端；断网或失败会自动重试，不丢数据。每 60 秒自动同步一次，也可手动立即同步。</p>
-      <button class="sync-btn" type="button" :disabled="syncing" @click="doSync">{{ syncing ? '同步中…' : '立即同步' }}</button>
+      <p class="sync-tip">{{ stats.lastSyncText }}</p>
       <p v-if="syncMsg" class="sync-msg">{{ syncMsg }}</p>
     </section>
 
-    <section class="steps">
-      <div class="step"><span>1</span><strong>打开携程</strong><p>在独立浏览器窗口登录并浏览目标酒店。</p></div>
-      <div class="step"><span>2</span><strong>采集当前酒店</strong><p>酒店详情页右下角点击“采集当前酒店”，读取价格与库存。</p></div>
-      <div class="step"><span>3</span><strong>同步业务数据</strong><p>数据存本地后自动同步云端，沿用现有数据加工与机器人通知。</p></div>
-    </section>
+    <details class="collection-help">
+      <summary>采集说明</summary>
+      <p>主店和竞对自动采集共用系统任务队列，由桌面端执行。请保持软件运行并登录携程；使用中的携程窗口不会被抢占，关闭后继续自动采集。</p>
+      <p>手动采集：打开酒店详情页，点击「采集当前酒店」。数据先存本地，再自动同步。</p>
+    </details>
 
     <section v-if="desktop" class="records-card">
       <div class="records-head">
         <strong>本地采集记录</strong>
         <div class="records-actions">
           <button class="records-refresh" type="button" @click="loadCollections">刷新</button>
-          <button class="records-refresh" type="button" @click="retryFailed">重试失败</button>
+          <button v-if="stats.failed" class="records-refresh" type="button" @click="retryFailed">重试失败</button>
           <button class="records-refresh" type="button" @click="clearSynced">清理已同步</button>
         </div>
       </div>
-      <p class="records-tip">记录每次采集都存在本地 SQLite，云端同步状态见上；默认显示最近 7 天，可按日期切换。</p>
+      <p class="records-tip">最近 7 天 · 点击记录查看房型价格</p>
       <div v-if="visibleDateGroups.length > 1" class="records-days">
         <button
           v-for="g in visibleDateGroups"
@@ -416,27 +408,16 @@ onUnmounted(() => { if (timer) clearInterval(timer); if (unlistenTask) unlistenT
 
 <style scoped>
 .local-page { padding-top: 24px; }
-.ctrip-account-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 10px 0 14px; padding: 12px 14px; border-radius: 12px; background: #f8fafc; border: 1px solid #e2e8f0; }
-.ctrip-account-card .account-copy { display: flex; align-items: flex-start; gap: 9px; min-width: 0; }
-.ctrip-account-card .account-copy div { display: flex; flex-direction: column; gap: 2px; }
-.ctrip-account-card strong { font-size: 14px; color: #0f172a; }
+.ctrip-account-card { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 12px 0; padding: 9px 12px; border-radius: 10px; background: #f8fafc; border: 1px solid #e2e8f0; }
+.ctrip-account-card strong { font-size: 13px; color: #0f172a; }
 .ctrip-account-card small { font-size: 12px; color: #64748b; }
-.ctrip-account-card button { flex: 0 0 auto; border: 0; border-radius: 8px; padding: 8px 12px; background: #0f5ead; color: #fff; font-size: 13px; cursor: pointer; }
-.ctrip-account-card .dot { width: 8px; height: 8px; margin-top: 5px; border-radius: 50%; background: #94a3b8; }
+.ctrip-account-card .dot { flex: 0 0 8px; height: 8px; border-radius: 50%; background: #94a3b8; }
 .ctrip-account-card.is-ok { background: #ecfdf5; border-color: #a7f3d0; }
 .ctrip-account-card.is-ok .dot { background: #10b981; }
 .ctrip-account-card.is-warn { background: #fffbeb; border-color: #fde68a; }
 .ctrip-account-card.is-warn .dot { background: #f59e0b; }
 .ctrip-account-card.is-bad { background: #fef2f2; border-color: #fecaca; }
 .ctrip-account-card.is-bad .dot { background: #ef4444; }
-.ctrip-session { display: inline-flex; align-items: center; gap: 7px; margin: 0 0 12px; padding: 6px 10px; border-radius: 999px; font-size: 13px; background: #f1f5f9; color: #475569; }
-.ctrip-session .dot { width: 7px; height: 7px; border-radius: 50%; background: #94a3b8; }
-.ctrip-session.is-ok { background: #ecfdf5; color: #047857; }
-.ctrip-session.is-ok .dot { background: #10b981; }
-.ctrip-session.is-warn { background: #fffbeb; color: #b45309; }
-.ctrip-session.is-warn .dot { background: #f59e0b; }
-.ctrip-session.is-bad { background: #fef2f2; color: #b91c1c; }
-.ctrip-session.is-bad .dot { background: #ef4444; }
 .login-expired-card { position: relative; display: flex; align-items: center; gap: 14px; margin-bottom: 16px; padding: 14px 18px; border-radius: 12px; background: #fff7ed; border: 1px solid #fdba74; }
 .login-expired-card .expired-body { flex: 1; display: flex; flex-direction: column; gap: 3px; }
 .login-expired-card .expired-body strong { color: #b45309; font-size: 15px; }
@@ -450,32 +431,31 @@ onUnmounted(() => { if (timer) clearInterval(timer); if (unlistenTask) unlistenT
 .notice-body strong { color: #15803d; font-size: 15px; }
 .notice-body span { color: #166534; font-size: 13px; }
 .notice-close { border: 0; background: transparent; font-size: 20px; color: #15803d; cursor: pointer; line-height: 1; }
-.local-hero { padding: 28px; border-radius: 18px; background: #fff; border: 1px solid #e2e8f0; }
-.eyebrow { color: #0f5ead; font-size: 12px; font-weight: 700; letter-spacing: .12em; }
-h1 { margin: 10px 0; color: #0f172a; font-size: 30px; }
-p { color: #64748b; line-height: 1.7; }
-.local-hero > p { max-width: 660px; font-size: 15px; }
-.hero-steps { margin: 16px 0 4px; padding: 0; list-style: none; display: grid; gap: 8px; max-width: 660px; }
-.hero-steps li { display: flex; align-items: center; gap: 10px; font-size: 14px; color: #334155; }
-.hero-steps li span { flex: 0 0 auto; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: #e8f3ff; color: #0f5ead; font-weight: 700; font-size: 12px; }
-.browser-button { display: flex; gap: 14px; align-items: center; margin-top: 24px; padding: 18px 24px; color: #fff; background: #0f5ead; border: 0; border-radius: 12px; cursor: pointer; box-shadow: 0 8px 18px rgba(15, 94, 173, .24); }
+.local-hero { padding: 20px; border-radius: 14px; background: #fff; border: 1px solid #e2e8f0; }
+h1 { margin: 0; color: #0f172a; font-size: 24px; }
+p { color: #64748b; line-height: 1.6; }
+.local-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.browser-button { display: inline-flex; gap: 7px; align-items: center; padding: 10px 14px; color: #fff; background: #0f5ead; border: 1px solid #0f5ead; border-radius: 8px; cursor: pointer; }
 .browser-button:hover { background: #1989fa; }
-.browser-button:disabled { opacity: .65; }
-.browser-button strong, .browser-button small { display: block; text-align: left; }
-.browser-button strong { font-size: 17px; }
-.browser-button small { margin-top: 5px; color: #dbeafe; }
-.browser-icon { font-size: 30px; }
-.sync-card { margin-top: 18px; padding: 20px; border: 1px solid #e2e8f0; border-radius: 14px; background: #fff; }
-.sync-head { display: flex; justify-content: space-between; align-items: baseline; }
-.sync-head strong { color: #1e293b; font-size: 16px; }
-.sync-time { color: #94a3b8; font-size: 12px; }
-.sync-stats { display: flex; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
-.chip { padding: 6px 12px; border-radius: 999px; font-size: 13px; font-weight: 600; }
+.browser-button.secondary { color: #334155; background: #fff; border-color: #cbd5e1; }
+.browser-button.secondary:hover { background: #f8fafc; }
+.browser-button:disabled { opacity: .65; cursor: default; }
+.browser-button strong { font-size: 13px; }
+.browser-icon { font-size: 17px; line-height: 1; }
+.add-by-id { margin-top: 12px; }
+.add-by-id summary, .collection-help summary { color: #64748b; font-size: 12px; cursor: pointer; }
+.collection-help { margin: 12px 0; padding: 0 4px; }
+.collection-help p { margin: 8px 0; font-size: 12px; }
+.sync-card { margin-top: 12px; padding: 14px 18px; border: 1px solid #e2e8f0; border-radius: 12px; background: #fff; }
+.sync-head { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.sync-head strong { color: #1e293b; font-size: 14px; }
+.sync-stats { display: flex; flex: 1; gap: 8px; flex-wrap: wrap; }
+.chip { padding: 4px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
 .chip-ok { background: #e7f8ee; color: #16a34a; }
 .chip-pending { background: #fff4e5; color: #d97706; }
 .chip-fail { background: #fdeaea; color: #dc2626; }
-.sync-tip { margin-top: 12px; font-size: 13px; color: #64748b; }
-.sync-btn { margin-top: 14px; padding: 11px 20px; border: 0; border-radius: 9px; background: #0f5ead; color: #fff; font-weight: 600; cursor: pointer; }
+.sync-tip { margin: 8px 0 0; font-size: 12px; color: #64748b; }
+.sync-btn { padding: 7px 12px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; color: #334155; font-size: 12px; cursor: pointer; }
 .sync-btn:disabled { opacity: .6; cursor: not-allowed; }
 .sync-msg { margin-top: 10px; font-size: 13px; color: #0f5ead; }
 .records-card { margin-top: 18px; padding: 20px; border: 1px solid #e2e8f0; border-radius: 14px; background: #fff; }
@@ -517,20 +497,19 @@ p { color: #64748b; line-height: 1.7; }
 .detail-table td { color: #1e293b; }
 .detail-table .dim { color: #94a3b8; }
 .detail-table .price { color: #0f5ead; font-weight: 700; }
-.steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-top: 18px; }
-.step { padding: 20px; border: 1px solid #e2e8f0; border-radius: 14px; background: #fff; }
-.step > span { display: grid; place-items: center; width: 30px; height: 30px; margin-bottom: 14px; color: #0f5ead; background: #e8f3ff; border-radius: 50%; font-weight: 700; }
-.step strong { color: #1e293b; }
 .mobile-notice { padding: 16px; margin-top: 20px; border-radius: 10px; background: #e8f3ff; color: #0f5ead; line-height: 1.6; }
 .error-text { color: #dc2626; }
-.settings-form { display: flex; gap: 12px; margin-top: 22px; align-items: flex-end; }
-.settings-form label { flex: 1; color: #334155; font-size: 13px; font-weight: 600; }
-.settings-form input { display: block; width: 100%; margin-top: 7px; padding: 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; }
-.settings-form button { padding: 13px 18px; border: 0; border-radius: 8px; background: #334155; color: #fff; cursor: pointer; }
+.settings-form { display: flex; gap: 8px; margin-top: 10px; }
+.settings-form input { flex: 1; min-width: 0; padding: 9px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px; }
+.settings-form button { flex-shrink: 0; padding: 9px 12px; border: 0; border-radius: 8px; background: #334155; color: #fff; cursor: pointer; }
 @media (max-width: 720px) {
   .local-page { padding-top: 16px; }
-  .local-hero { padding: 20px; }
-  h1 { font-size: 25px; }
-  .steps { grid-template-columns: 1fr; gap: 10px; }
+  .local-hero { padding: 16px; }
+  h1 { font-size: 22px; }
+  .ctrip-account-card small { flex-basis: 100%; margin-left: 16px; }
+  .records-head { align-items: flex-start; gap: 10px; flex-wrap: wrap; }
+  .records-actions { flex-wrap: wrap; }
+  .records-list li { flex-direction: column; }
+  .rec-side { flex-wrap: wrap; }
 }
 </style>

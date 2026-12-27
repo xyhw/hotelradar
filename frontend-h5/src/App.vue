@@ -8,11 +8,21 @@
       <router-link to="/ctrip-local" class="local-nav">
         <span class="local-dot" aria-hidden="true" /><strong>本地携程采集</strong><span>浏览携程 · 本机采集</span>
       </router-link>
-      <div class="desktop-update">
-        <button type="button" :disabled="updateState === 'checking' || updateState === 'downloading'" @click="checkForUpdate">
-          {{ updateButtonLabel }}
-        </button>
-        <span v-if="updateMessage" role="status">{{ updateMessage }}</span>
+      <div class="desktop-update" :class="{ 'has-update': updateState === 'available' || updateState === 'downloading' }">
+        <div v-if="updateState !== 'available'" class="update-head">
+          <strong v-if="updateState === 'downloading'">正在更新</strong>
+          <button type="button" :disabled="updateState === 'checking' || updateState === 'downloading'" @click="checkForUpdate">
+            {{ updateButtonLabel }}
+          </button>
+        </div>
+        <span v-if="updateMessage" class="update-message" role="status">{{ updateMessage }}</span>
+        <div v-if="updateState === 'available'" class="update-actions">
+          <button type="button" class="update-install" @click="checkForUpdate">立即更新</button>
+          <button type="button" class="update-later" @click="dismissUpdate">稍后</button>
+        </div>
+        <div v-if="updateState === 'downloading'" class="update-progress" role="progressbar" :aria-valuenow="update.progress?.percent || 0" aria-valuemin="0" aria-valuemax="100">
+          <div class="update-progress-fill" :style="{ width: `${update.progress?.percent || 0}%` }" />
+        </div>
       </div>
       <div class="desktop-version">Windows 本地工作台</div>
     </nav>
@@ -20,11 +30,15 @@
     <div class="shell-ornament shell-ornament-a" aria-hidden="true" />
     <div class="shell-ornament shell-ornament-b" aria-hidden="true" />
     <div v-if="showPageNavigation" class="page-navigation" aria-label="页面导航">
-      <button type="button" @click="goBack">‹ 返回</button>
+      <button v-if="showBackButton" type="button" @click="goBack">‹ 返回</button>
       <router-link v-if="route.path !== '/'" to="/">首页</router-link>
       <router-link v-if="route.path !== '/profile'" to="/profile">我的</router-link>
     </div>
     <router-view />
+    </div>
+    <div v-if="desktopNotice" class="desktop-toast" role="status" aria-live="polite">
+      <span>{{ desktopNotice }}</span>
+      <button type="button" aria-label="关闭通知" @click="desktopNotice = ''">×</button>
     </div>
   </div>
   <van-tabbar v-if="showTabbar" v-model="active" route class="app-tabbar">
@@ -45,13 +59,27 @@ import { isDesktopApp } from './services/desktop'
 
 const active = ref(0)
 type UpdateState = 'idle' | 'checking' | 'available' | 'downloading' | 'current' | 'error'
-const update = reactive<{ status: UpdateState; message: string }>({ status: 'idle', message: '' })
+const update = reactive<{ status: UpdateState; message: string; progress: null | { phase: string; received: number; total: number; percent: number; version?: string } }>({ status: 'idle', message: '', progress: null })
 const updateState = computed(() => update.status)
 const updateMessage = computed(() => update.message)
-const runUpdateAction = createPortableUpdater(update, async (command: string) => {
-  const { invoke } = await import('@tauri-apps/api/core')
-  return invoke(command)
-})
+const desktopNotice = ref('')
+let desktopNoticeTimer: ReturnType<typeof window.setTimeout> | null = null
+function showDesktopNotice(message: string) {
+  desktopNotice.value = message
+  if (desktopNoticeTimer) window.clearTimeout(desktopNoticeTimer)
+  desktopNoticeTimer = window.setTimeout(() => { desktopNotice.value = '' }, 5000)
+}
+const runUpdateAction = createPortableUpdater(
+  update,
+  async (command: string) => {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke(command)
+  },
+  async (handler) => {
+    const { listen } = await import('@tauri-apps/api/event')
+    return listen('hotelradar-update-progress', handler)
+  },
+)
 const updateButtonLabel = computed(() => ({
   idle: '检查更新',
   checking: '正在检查…',
@@ -66,9 +94,11 @@ const desktop = isDesktopApp()
 // Teleport 到 body 的所有弹层共用桌面内容边界，手机端不设置此类。
 if (typeof document !== 'undefined') document.body.classList.toggle('hotelradar-desktop', desktop)
 const showPageNavigation = computed(() => !['/login', '/reset-password', '/verify-email', '/auth/callback'].includes(route.path) && !route.path.startsWith('/admin'))
+const showBackButton = computed(() => route.path.startsWith('/circle/') || route.path.startsWith('/decision/') || ['/search', '/orders', '/settings', '/notify-settings', '/robot-notice', '/ctrip-binding', '/ctrip-local'].includes(route.path))
 function goBack() {
+  const fallback = route.path.startsWith('/circle/') ? '/circle' : route.path.startsWith('/decision/') ? '/decision' : route.path === '/ctrip-local' || route.path === '/ctrip-binding' ? '/profile' : route.path === '/search' ? '/' : '/profile'
   if (router.options.history.state.back) router.back()
-  else router.push(route.path.startsWith('/circle/') ? '/circle' : route.path.startsWith('/decision/') ? '/decision' : '/profile')
+  else router.push(fallback)
 }
 let unlistenCollected: any = null
 let unlistenLoginExpired: any = null
@@ -81,6 +111,7 @@ onMounted(async () => {
     const { listen } = await import('@tauri-apps/api/event')
     unlistenCollected = await listen('hotelradar-collected', (event: any) => {
       const msg = event?.payload?.message || '采集成功，已同步至 HotelRadar'
+      showDesktopNotice(msg)
       if (router.currentRoute.value.path !== '/ctrip-local') {
         try {
           sessionStorage.removeItem('hr-ctrip-login-expired')
@@ -108,9 +139,13 @@ onMounted(async () => {
 async function checkForUpdate() {
   if (desktop) await runUpdateAction()
 }
+function dismissUpdate() {
+  runUpdateAction.dismiss?.()
+}
 
 onUnmounted(() => {
   if (updateCheckTimer) window.clearTimeout(updateCheckTimer)
+  if (desktopNoticeTimer) window.clearTimeout(desktopNoticeTimer)
   if (unlistenCollected) unlistenCollected()
   if (unlistenLoginExpired) unlistenLoginExpired()
 })
@@ -141,6 +176,7 @@ body.hotelradar-desktop .van-popup--bottom,
 body.hotelradar-desktop .van-overlay { left: 236px !important; right: 0; width: calc(100% - 236px) !important; box-sizing: border-box; }
 body.hotelradar-desktop .van-dialog { left: calc(50% + 118px); max-width: calc(100% - 260px); }
 body.hotelradar-desktop .detail-mask { left: 236px; }
+@media (max-width: 620px) { .desktop-toast { right: 12px; bottom: 12px; max-width: calc(100vw - 24px); } }
 .app-layout.is-desktop { min-height: 100vh; padding-left: 236px; }
 .desktop-nav { position: fixed; z-index: 30; inset: 0 auto 0 0; width: 236px; display: flex; flex-direction: column; gap: 8px; padding: 28px 16px 20px; color: #1e293b; background: #fff; border-right: 1px solid #e5e7eb; box-shadow: 4px 0 24px rgba(15, 23, 42, .06); }
 .desktop-brand { display: flex; gap: 10px; align-items: center; padding: 0 8px 28px; }
@@ -156,11 +192,21 @@ body.hotelradar-desktop .detail-mask { left: 236px; }
 .local-nav span:last-child { color: #dbeafe; font-size: 12px; }
 .local-nav.router-link-active { outline: 3px solid #bfdbfe; outline-offset: 3px; }
 .local-dot { width: 10px; height: 10px; border-radius: 50%; background: #86efac; box-shadow: 0 0 0 5px rgba(134, 239, 172, .18); }
-.desktop-update { display: flex; flex-direction: column; gap: 6px; margin: auto 0 4px; padding: 10px 11px; border: 1px solid #e2e8f0; border-radius: 10px; background: #f8fafc; }
+.desktop-update { display: flex; flex-direction: column; gap: 8px; margin: auto 0 4px; padding: 12px; border: 1px solid #e2e8f0; border-radius: 12px; background: #f8fafc; }
+.desktop-update.has-update { border-color: #bfdbfe; background: #f0f7ff; }
+.desktop-update .update-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.desktop-update strong { color: #1e293b; font-size: 13px; }
 .desktop-update button { align-self: flex-start; padding: 0; border: 0; color: #0f5ead; background: transparent; font: inherit; font-size: 13px; font-weight: 700; cursor: pointer; }
+.desktop-update .update-message { color: #64748b; font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.desktop-update .update-actions { display: flex; gap: 8px; align-items: center; }
+.desktop-update .update-actions .update-install { padding: 6px 10px; border-radius: 7px; color: #fff; background: #0f5ead; }
+.desktop-update .update-actions .update-later { padding: 6px 8px; color: #64748b; font-size: 12px; }
 .desktop-update button:disabled { opacity: .55; cursor: wait; }
-.desktop-update span { color: #64748b; font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.desktop-update .update-progress { height: 6px; overflow: hidden; border-radius: 999px; background: #dbeafe; }
+.desktop-update .update-progress-fill { height: 100%; border-radius: inherit; background: linear-gradient(90deg, #0f5ead, #38bdf8); transition: width .18s ease; }
 .desktop-version { color: #94a3b8; font-size: 12px; text-align: center; }
+.desktop-toast { position: fixed; z-index: 90; right: 24px; bottom: 24px; display: flex; align-items: flex-start; gap: 14px; max-width: min(420px, calc(100vw - 280px)); padding: 14px 16px; border: 1px solid #bfdbfe; border-radius: 12px; color: #0f3b68; background: #eff6ff; box-shadow: 0 12px 35px rgba(15, 23, 42, .18); font-size: 14px; line-height: 1.5; }
+.desktop-toast button { flex: 0 0 auto; padding: 0; border: 0; color: #64748b; background: transparent; font-size: 18px; cursor: pointer; }
 .app-tabbar .local-tab .van-tabbar-item__text { color: #0f5ead; font-weight: 700; }
 
 .shell-ornament {

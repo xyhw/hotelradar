@@ -8,8 +8,9 @@ import hotelsRoutes from '../src/routes/hotels.mjs';
 import MonitorList from '../src/models/MonitorList.mjs';
 import User from '../src/models/User.mjs';
 import { connectTestDb, disconnectTestDb, resetTables } from '../test-support/db.mjs';
+import ScrapeJob from '../src/models/ScrapeJob.mjs';
 
-const TABLES = ['users', 'monitor_lists', 'system_configs', 'operation_logs'];
+const TABLES = ['users', 'monitor_lists', 'system_configs', 'operation_logs', 'scrape_jobs'];
 let server;
 let baseUrl;
 let seq = 0;
@@ -42,13 +43,14 @@ async function createUser(plan = 'pro') {
   });
 }
 
-async function addMainHotel(user) {
+async function addMainHotel(user, hotelId = 'ctrip:111') {
+  const providerHotelId = String(hotelId).replace(/^ctrip:/, '');
   return MonitorList.create({
     userId: user._id,
-    hotelId: 'ctrip:111',
+    hotelId,
     role: 'own',
     providerId: 'ctrip',
-    providerHotelId: '111',
+    providerHotelId,
     name: '我的携程酒店',
     city: '郑州',
   });
@@ -71,6 +73,7 @@ describe('携程竞争圈手动添加', () => {
     await resetTables(TABLES);
     const app = express();
     app.use(express.json());
+    app.use('/api/monitor', (await import('../src/routes/monitor.mjs')).default);
     app.use('/api/hotels', hotelsRoutes);
     server = http.createServer(app).listen(0);
     baseUrl = `http://127.0.0.1:${server.address().port}`;
@@ -82,7 +85,7 @@ describe('携程竞争圈手动添加', () => {
     await disconnectTestDb();
   });
 
-  it('只写入竞争圈和隐藏采集目标，不进入我的酒店', async () => {
+  it('只写入竞争圈和隐藏采集目标，新增时进入统一桌面执行队列', async () => {
     const user = await createUser();
     await addMainHotel(user);
     const token = tokenFor(user);
@@ -93,6 +96,11 @@ describe('携程竞争圈手动添加', () => {
     assert.equal(added.body.ok, true);
     assert.equal(added.body.competitorHotels.length, 1);
     assert.equal(added.body.competitorHotels[0].hotelId, 'ctrip:222');
+    assert.equal(added.body.jobIds.length, 1);
+    const job = await ScrapeJob.findById(added.body.jobIds[0]).lean();
+    assert.equal(job.hotelId, 'ctrip:222');
+    assert.equal(job.providerId, 'ctrip');
+    assert.equal(job.source, 'competitor_add');
 
     const hidden = await MonitorList.findOne({ userId: user._id, hotelId: 'ctrip:222' }).lean();
     assert.equal(hidden.role, 'competitor');
@@ -107,6 +115,24 @@ describe('携程竞争圈手动添加', () => {
     assert.equal(again.body.already, true);
     const count = await MonitorList.countDocuments({ userId: user._id, hotelId: 'ctrip:222' });
     assert.equal(count, 1);
+    assert.equal(await ScrapeJob.countDocuments({ userId: user._id, hotelId: 'ctrip:222' }), 1);
+  });
+
+  it('手动刷新允许将竞对 hotelId 直接加入队列', async () => {
+    const user = await createUser();
+    await addMainHotel(user);
+    const competitor = await MonitorList.create({
+      userId: user._id, hotelId: 'ctrip:777', role: 'competitor', providerId: 'ctrip',
+      providerHotelId: '777', name: '已配置竞对', isActive: true,
+    });
+    const response = await api('POST', '/api/monitor/refresh', {
+      token: tokenFor(user), body: { hotelId: competitor.hotelId },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.jobIds.length, 1);
+    const job = await ScrapeJob.findById(response.body.jobIds[0]).lean();
+    assert.equal(job.hotelId, competitor.hotelId);
+    assert.equal(job.providerId, 'ctrip');
   });
 
   it('只允许向携程主店添加携程竞对', async () => {

@@ -39,6 +39,8 @@ const COLUMNS = {
     'channel_chain JSONB NOT NULL DEFAULT \'[]\'', 'channel_used TEXT NOT NULL DEFAULT \'\'',
     'cooldown_hit BOOLEAN NOT NULL DEFAULT false', 'priority INTEGER NOT NULL DEFAULT 0',
     'retry_count INTEGER NOT NULL DEFAULT 0', 'check_in TEXT', 'check_out TEXT',
+    'lease_token TEXT NOT NULL DEFAULT \'\'', 'lease_expires_at TIMESTAMPTZ',
+    'active_dedupe_key TEXT',
     'observed_at TIMESTAMPTZ', 'min_price INTEGER', 'duration_ms INTEGER',
     'scrape_duration_ms INTEGER', 'error_layer TEXT NOT NULL DEFAULT \'\'',
     'scrape_record_id TEXT', 'shared_user_ids JSONB NOT NULL DEFAULT \'[]\'',
@@ -80,11 +82,15 @@ const UNIQUE_INDEXES = [
   ['uq_identity_wecom', 'aibot_identities', '(bot_ref, wecom_userid) WHERE wecom_userid <> \'\''],
   ['uq_identity_feishu', 'aibot_identities', '(feishu_app_ref, feishu_open_id) WHERE feishu_open_id <> \'\''],
   ['uq_job_parent_type', 'scrape_jobs', '(parent_job_id, job_type) WHERE parent_job_id IS NOT NULL'],
+  ['uq_scrape_job_active_key', 'scrape_jobs', "(active_dedupe_key) WHERE active_dedupe_key IS NOT NULL AND status IN ('queued', 'running')"],
   ['uq_record_user_idem', 'scrape_records',
     '(user_id, (local_client->>\'idempotencyKey\')) WHERE local_client->>\'idempotencyKey\' IS NOT NULL AND local_client->>\'idempotencyKey\' <> \'\''],
 ];
 
 export async function migrateAddIndexes() {
+  // This index shipped first with a broader terminal-row predicate; CREATE IF NOT EXISTS
+  // would preserve that stale definition, so replace it with the active-state predicate.
+  try { await query('DROP INDEX IF EXISTS "uq_scrape_job_active_key"'); } catch {}
   let applied = 0;
   for (const [name, table, cols] of UNIQUE_INDEXES) {
     try {
