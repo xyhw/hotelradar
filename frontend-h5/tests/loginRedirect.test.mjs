@@ -17,4 +17,10 @@ describe('login redirect helpers', () => {
     );
     assert.equal(buildLoginRedirectPath('/login'), '/login');
   });
+
+  it('preserves the competitor and main-hotel deep link through login', () => {
+    const target = '/circle/competitor/C?h=B%20%2F%202';
+    const login = new URL(buildLoginRedirectPath(target), 'https://example.test');
+    assert.equal(normalizeRelativeRedirect(login.searchParams.get('redirect')), target);
+  });
 });

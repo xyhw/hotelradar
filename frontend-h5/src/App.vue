@@ -1,6 +1,6 @@
 <template>
-  <div class="app-layout" :class="{ 'is-desktop': desktop }">
-    <nav v-if="desktop" class="desktop-nav" aria-label="桌面主导航">
+  <div class="app-layout" :class="{ 'is-desktop': desktop && !isAuthPage }">
+    <nav v-if="desktop && !isAuthPage" class="desktop-nav" aria-label="桌面主导航">
       <div class="desktop-brand"><div class="brand-symbol">HR</div><div><strong>HotelRadar</strong><span>酒店价格工作台</span></div></div>
       <router-link v-for="item in navigation" :key="item.path" :to="item.path" class="nav-link">
         <span class="nav-symbol" aria-hidden="true">{{ item.symbol }}</span><span>{{ item.label }}</span>
@@ -35,6 +35,7 @@ const active = ref(0)
 const route = useRoute()
 const router = useRouter()
 const desktop = isDesktopApp()
+const isAuthPage = computed(() => ['/login', '/reset-password', '/verify-email', '/auth/callback'].includes(route.path))
 let unlistenCollected: any = null
 let unlistenLoginExpired: any = null
 
@@ -80,8 +81,7 @@ const navigation = [
   { path: '/profile', label: '我的', symbol: '●' },
 ]
 const showTabbar = computed(() => {
-  if (desktop) return false
-  if (route.path === '/login' || route.path === '/reset-password' || route.path === '/verify-email') return false
+  if (desktop || isAuthPage.value) return false
   return !route.path.startsWith('/admin')
 })
 </script>

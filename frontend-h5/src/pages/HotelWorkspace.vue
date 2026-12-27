@@ -252,6 +252,7 @@ import { currentHotelId as globalHotelId, setCurrentHotelId } from '../store/hot
 import HotelHeaderCard from '../components/HotelHeaderCard.vue'
 import HistoryTrend from '../components/HistoryTrend.vue'
 import CompetitorStrip from '../components/CompetitorStrip.vue'
+import { resolveHotelContext } from '../utils/hotelNavigation.mjs'
 
 const route = useRoute()
 const router = useRouter()
@@ -457,6 +458,10 @@ function sparkline(points: any[]) {
 function selectHotel(id: string) {
   showPicker.value = false
   if (currentHotelId.value === id) return
+  if (route.query.h) {
+    router.replace({ path: '/hotel', query: { ...route.query, h: id } })
+    return
+  }
   switchHotel(id)
 }
 
@@ -484,15 +489,24 @@ async function confirmRemoveHotel(hotel: any) {
   }
 }
 
-function switchHotel(id: string) {
+function setWorkspaceHotel(id: string) {
   if (currentHotelId.value === id) return
   currentHotelId.value = id
-  setCurrentHotelId(id)
   liveAdvice.value = null // 切店清空实时结果，避免张冠李戴
-  loadCurrentDetail(id)
+  currentDetail.value = null
   // 历史数据随酒店切换失效，重置懒加载标记
   historyLoadedHotelId = ''
   historyRecords.value = []
+  expandedDate.value = ''
+  historyRequestSeq++
+  historyLoading.value = false
+}
+
+function switchHotel(id: string) {
+  if (currentHotelId.value === id) return
+  setWorkspaceHotel(id)
+  setCurrentHotelId(id)
+  loadCurrentDetail(id)
   if (activeTab.value === 1) loadHistory(id)
 }
 
@@ -537,11 +551,12 @@ const adviceCard = computed(() => {
 })
 
 async function runLiveAdvice() {
-  const hotelId = currentHotelId.value || currentHotelId.value
+  const hotelId = currentHotelId.value
   if (!hotelId || liveAdviceLoading.value) return
   liveAdviceLoading.value = true
   try {
     const res = await requestLiveAdvice(String(hotelId), 'today')
+    if (currentHotelId.value !== hotelId) return
     if (res?.ok) {
       liveAdvice.value = res
       const used = res?.rangeAdvice?.llmMeta?.used === true
@@ -550,7 +565,7 @@ async function runLiveAdvice() {
       showToast('实时分析失败，请稍后再试')
     }
   } catch (e: any) {
-    showToast(e?.message || '实时分析失败')
+    if (currentHotelId.value === hotelId) showToast(e?.message || '实时分析失败')
   } finally {
     liveAdviceLoading.value = false
   }
@@ -649,13 +664,8 @@ const load = async () => {
     const monitors = await getMonitorList('active')
     claimedHotels.value = Array.isArray(monitors) ? monitors : []
     
-    // 优先采用全局已选中的酒店，否则取列表第一家
-    const fallbackId = claimedHotels.value.length ? String(claimedHotels.value[0].hotelId) : ''
-    const targetId = (currentHotelId.value && claimedHotels.value.some(h => String(h.hotelId) === currentHotelId.value))
-      ? currentHotelId.value
-      : (claimedHotels.value.some(h => String(h.hotelId) === globalHotelId.value) ? globalHotelId.value : fallbackId)
-    
-    currentHotelId.value = targetId
+    const targetId = resolveWorkspaceHotel(route.query.h)
+    setWorkspaceHotel(targetId)
     setCurrentHotelId(targetId)
     if (!targetId) {
       currentDetail.value = null
@@ -680,11 +690,19 @@ const load = async () => {
   }
 }
 
-onMounted(() => {
-  // /hotel/:id 重定向携带 ?h=<id> 时优先定位该酒店
-  const qh = String(route.query.h || '')
-  if (qh) currentHotelId.value = qh
-  load()
+function resolveWorkspaceHotel(queryHotelId: unknown) {
+  const requestedHotelId = typeof queryHotelId === 'string' ? queryHotelId : ''
+  const validatedId = resolveHotelContext(claimedHotels.value, requestedHotelId, globalHotelId.value)
+  if (requestedHotelId && !validatedId) showToast('该门店不在你的监控列表，请重新选择')
+  return validatedId || resolveHotelContext(claimedHotels.value, '', globalHotelId.value)
+}
+
+onMounted(load)
+
+watch(() => route.query.h, (hotelId) => {
+  if (route.name !== 'HotelWorkspace' || !claimedHotels.value.length) return
+  const nextId = resolveWorkspaceHotel(hotelId)
+  if (nextId) switchHotel(nextId)
 })
 </script>
 

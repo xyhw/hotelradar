@@ -2,12 +2,18 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  buildCompetitorAlertPath,
   buildMetricValue,
   formatAlertMetricValue,
   resolveAlertType,
 } from '../src/services/alertService.mjs';
 
 describe('alert service helpers', () => {
+  it('keeps the main hotel in competitor alert links and encodes both IDs', () => {
+    assert.equal(buildCompetitorAlertPath('B', 'C'), '/circle/competitor/C?h=B');
+    assert.equal(buildCompetitorAlertPath('B / 2', 'C/#'), '/circle/competitor/C%2F%23?h=B%20%2F%202');
+    assert.equal(buildCompetitorAlertPath('B', ''), '/circle?h=B');
+  });
   it('maps alert metrics to semantic alert types', () => {
     assert.equal(resolveAlertType('price_change_pct'), 'price_change');
     assert.equal(resolveAlertType('sold_out_rate'), 'sold_out');

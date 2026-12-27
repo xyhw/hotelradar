@@ -1,17 +1,19 @@
 <script setup lang="ts">
 // 竞对下钻详情页：一切数据 vs 我的酒店；无"添加到监控"入口（硬边界）
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { getCompetitorCompare } from '../services/monitor'
 import { usePlanGate } from '../composables/usePlanGate'
 import GapTrend from '../components/GapTrend.vue'
 import type { RoomRow } from '../services/monitor'
+import { setCurrentHotelId } from '../store/hotelContext'
 
 const route = useRoute()
 const router = useRouter()
 // B4：免费版深度对比被后端裁剪（monitor.mjs stripPremiumFields），weekendPremium 恒 null → 升级占位
 const { load: loadPlanGate, isFree } = usePlanGate()
 const loading = ref(true)
+const loadError = ref('')
 const data = ref<Awaited<ReturnType<typeof getCompetitorCompare>> | null>(null)
 
 const hotelId = computed(() => String(route.query.h || ''))
@@ -19,28 +21,44 @@ const compId = computed(() => String(route.params.competitorHotelId))
 
 let requestSeqCounter = 0
 
-onMounted(async () => {
-  loadPlanGate()
+async function loadCompare() {
+  const requestSeq = ++requestSeqCounter
+  const requestedHotelId = hotelId.value
+  const requestedCompId = compId.value
+  data.value = null
+  loadError.value = ''
   if (!hotelId.value || !compId.value) {
-    router.replace('/circle')
+    loading.value = false
+    loadError.value = '该链接缺少主酒店，请选择主酒店后查看竞对。'
     return
   }
-  const requestSeq = ++requestSeqCounter
+  loading.value = true
   try {
-    const res = await getCompetitorCompare(hotelId.value, compId.value)
+    const res = await getCompetitorCompare(requestedHotelId, requestedCompId)
     if (requestSeq !== requestSeqCounter) return
+    setCurrentHotelId(requestedHotelId)
     if (!res.competitor) {
-      router.replace('/circle')
+      loadError.value = '该竞对不在当前竞争圈内，或尚未采集数据。'
       return
     }
     data.value = res
   } catch {
     if (requestSeq !== requestSeqCounter) return
-    router.replace('/circle')
+    loadError.value = '无法加载该竞对，请确认主酒店及竞争圈配置。'
   } finally {
     if (requestSeq === requestSeqCounter) loading.value = false
   }
+}
+
+function returnToCircle() {
+  router.push({ path: '/circle', query: { h: hotelId.value } })
+}
+
+onMounted(() => {
+  loadPlanGate()
+  loadCompare()
 })
+watch([hotelId, compId], loadCompare)
 
 // 双曲线走势：竞对（实线）+ 我（虚线），统一归一化
 const chart = computed(() => {
@@ -98,7 +116,15 @@ function stockText(r: RoomRow) {
 
 <template>
   <div class="page">
+    <div class="card">
+      <van-button size="small" plain @click="returnToCircle">返回竞争圈</van-button>
+    </div>
     <div v-if="loading" class="card"><van-skeleton title :row="6" /></div>
+    <div v-else-if="loadError" class="card">
+      <van-empty :description="loadError">
+        <van-button size="small" type="primary" @click="returnToCircle">请选择主酒店</van-button>
+      </van-empty>
+    </div>
 
     <template v-else-if="data">
       <!-- 顶部：竞对信息 + 排名 + 价差 -->

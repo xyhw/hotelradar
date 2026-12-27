@@ -127,6 +127,7 @@ import { currentHotelId as globalHotelId, setCurrentHotelId } from '../store/hot
 import HotelCockpitCard from '../components/HotelCockpitCard.vue'
 import CompetitorStrip from '../components/CompetitorStrip.vue'
 import LatestAlertsCard from '../components/LatestAlertsCard.vue'
+import { buildHotelPath, resolveAlertPath } from '../utils/hotelNavigation.mjs'
 
 const router = useRouter()
 
@@ -174,11 +175,12 @@ const canClaimMore = computed(() => hotelLimit.value > 1 || claimedHotels.value.
 
 // ---- 跳转 ----
 function goSearchPage() { router.push('/search') }
-function goDetail(item: any) { if (item) router.push('/hotel') }
+function goDetail(item: any) {
+  if (item) router.push(buildHotelPath(item.hotelId || item.id || currentHotelId.value))
+}
 
 function openAlert(a: any) {
-  const url = a?.actionUrl || (a?.hotelId ? '/hotel' : '/decision')
-  router.push(url)
+  router.push(resolveAlertPath(a))
 }
 
 function hotelMeta(hotel: any) {

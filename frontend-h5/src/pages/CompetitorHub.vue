@@ -149,7 +149,8 @@
 <script setup lang="ts">
 // 竞争圈页：以当前选中的主酒店为中心，展示收益盯盘概览、对标矩阵与动态
 import { computed, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
+import { showToast } from 'vant'
 import { getMonitorList } from '../services/hotels'
 import { getCompare } from '../services/monitor'
 import type { CompareMatrixRow, CompetitorEvent } from '../services/monitor'
@@ -159,8 +160,10 @@ import CompetitorMatrix from '../components/CompetitorMatrix.vue'
 import CompetitorEvents from '../components/CompetitorEvents.vue'
 import GapTrend from '../components/GapTrend.vue'
 import StockCompare from '../components/StockCompare.vue'
+import { resolveHotelContext } from '../utils/hotelNavigation.mjs'
 
 const router = useRouter()
+const route = useRoute()
 const loading = ref(true)
 const claimedHotels = ref<any[]>([])
 const currentHotelId = ref(globalHotelId.value || '')
@@ -267,6 +270,11 @@ function selectHotel(hotelId: string) {
     showPicker.value = false
     return
   }
+  if (route.query.h) {
+    showPicker.value = false
+    router.replace({ path: '/circle', query: { ...route.query, h: hotelId } })
+    return
+  }
   currentHotelId.value = hotelId
   setCurrentHotelId(hotelId)
   showPicker.value = false
@@ -291,7 +299,7 @@ async function loadCompare(hotelId: string) {
 
 // 监听全局 store 主酒店变化（如从首页或我的酒店切换了店）
 watch(globalHotelId, (newId) => {
-  if (newId && newId !== currentHotelId.value) {
+  if (route.name === 'CompetitorHub' && !route.query.h && claimedHotels.value.some(h => String(h.hotelId) === newId) && newId !== currentHotelId.value) {
     currentHotelId.value = newId
     loadCompare(newId)
   }
@@ -303,13 +311,7 @@ onMounted(async () => {
     claimedHotels.value = Array.isArray(monitors) ? monitors : []
     
     // 如果全局已有选中的有效主酒店，沿用；否则取列表第一个
-    const hasGlobal = claimedHotels.value.some(h => String(h.hotelId) === globalHotelId.value)
-    let validGlobalId = ''
-    if (hasGlobal) {
-      validGlobalId = globalHotelId.value
-    } else if (claimedHotels.value.length) {
-      validGlobalId = String(claimedHotels.value[0].hotelId)
-    }
+    const validGlobalId = resolveCircleHotel(route.query.h)
 
     currentHotelId.value = validGlobalId
     if (validGlobalId && validGlobalId !== globalHotelId.value) {
@@ -323,6 +325,23 @@ onMounted(async () => {
     claimedHotels.value = []
   } finally {
     loading.value = false
+  }
+})
+
+function resolveCircleHotel(queryHotelId: unknown) {
+  const requestedHotelId = typeof queryHotelId === 'string' ? queryHotelId : ''
+  const validatedId = resolveHotelContext(claimedHotels.value, requestedHotelId, globalHotelId.value)
+  if (requestedHotelId && !validatedId) showToast('该门店不在你的监控列表，请重新选择')
+  return validatedId || resolveHotelContext(claimedHotels.value, '', globalHotelId.value)
+}
+
+watch(() => route.query.h, (hotelId) => {
+  if (route.name !== 'CompetitorHub' || !claimedHotels.value.length) return
+  const nextId = resolveCircleHotel(hotelId)
+  if (nextId && nextId !== currentHotelId.value) {
+    currentHotelId.value = nextId
+    setCurrentHotelId(nextId)
+    loadCompare(nextId)
   }
 })
 </script>

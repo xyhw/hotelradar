@@ -27,6 +27,14 @@ const ALERT_TYPE_BY_METRIC = {
   competitor_stock_release: 'competitor_opportunity',
 };
 
+export function buildCompetitorAlertPath(hotelId, competitorHotelId) {
+  const mainId = String(hotelId || '').trim();
+  const competitorId = String(competitorHotelId || '').trim();
+  if (!mainId) return '/circle';
+  if (!competitorId) return '/circle?h=' + encodeURIComponent(mainId);
+  return '/circle/competitor/' + encodeURIComponent(competitorId) + '?h=' + encodeURIComponent(mainId);
+}
+
 function roundAlertValue(n) {
   return Math.round(Number(n) * 100) / 100;
 }
@@ -554,7 +562,7 @@ export async function checkCompareAlerts(userId, hotelId, latest) {
           eventSlot: myLatest.scrapedAt || null, eventScope: 'today',
         },
         actionSuggestion: rule.actionSuggestion || '',
-        actionUrl: signal.hotelId ? `/circle/competitor/${signal.hotelId}` : '/circle',
+        actionUrl: buildCompetitorAlertPath(hotelId, signal.hotelId),
         sentAt: new Date(),
       });
       const pushLatest = { ...latest, alertDetailText: detail };
@@ -654,7 +662,7 @@ export async function checkCompareAlerts(userId, hotelId, latest) {
           eventScope: 'today',
         },
         actionSuggestion: rule.actionSuggestion || '',
-        actionUrl: `/circle/competitor/${sig.competitorHotelId}`,
+        actionUrl: buildCompetitorAlertPath(hotelId, sig.competitorHotelId),
         sentAt: new Date(),
       });
 
