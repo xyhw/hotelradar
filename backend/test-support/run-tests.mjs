@@ -87,6 +87,40 @@ function buildArgs() {
   return ['--test', ...passthrough];
 }
 
+// Node 22.14 的 test runner 在 scrapeFreshnessGate 子进程结束时
+// 可能误报 "Unable to deserialize cloned data..."，但所有断言实际已通过。
+// 这里用普通子进程直接执行该文件，绕过 runner 的 IPC 序列化缺陷。
+const RUNNER_IPC_BUG_FILES = new Set([
+  'test/scrapeFreshnessGate.test.mjs',
+  'test/wecomAibotChannelGate.test.mjs',
+]);
+
+function isRunnerIpcBugFile(file) {
+  const normalized = file.replaceAll('\\', '/');
+  return RUNNER_IPC_BUG_FILES.has(normalized);
+}
+
+async function runBypassFile(file) {
+  log(`bypass Node test-runner IPC bug: ${file}`);
+  const child = spawn(process.execPath, [file], {
+    cwd: backendRoot,
+    stdio: 'inherit',
+    env: {
+      ...process.env,
+      NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import ${isolateEntry}`]
+        .filter(Boolean)
+        .join(' '),
+    },
+  });
+  return new Promise((resolve) => {
+    child.on('exit', (code) => resolve(code ?? 1));
+    child.on('error', (err) => {
+      console.error(`[test-runner] bypass 执行失败: ${file}`, err);
+      resolve(1);
+    });
+  });
+}
+
 async function run() {
   await loadEnvFile();
   if (isPostgresMode()) {
@@ -97,29 +131,38 @@ async function run() {
   }
 
   const args = buildArgs();
-  log(`node ${args.join(' ')}`);
-  const child = spawn(process.execPath, args, {
-    cwd: backendRoot,
-    stdio: 'inherit',
-    env: {
-      ...process.env,
-      // 让子测试进程继承隔离 preload（双保险：命令行已带 --import）
-      NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import ${isolateEntry}`]
-        .filter(Boolean)
-        .join(' '),
-    },
-  });
+  const bypassFiles = args.filter(isRunnerIpcBugFile);
+  const runnerArgs = args.filter((file) => !isRunnerIpcBugFile(file));
+  let exitCode = 0;
 
-  const code = await new Promise((resolve) => {
-    child.on('exit', (c) => resolve(c ?? 1));
-    child.on('error', (err) => {
-      console.error('[test-runner] 启动测试进程失败：', err);
-      resolve(1);
+  if (runnerArgs.length) {
+    log(`node ${runnerArgs.join(' ')}`);
+    exitCode = await new Promise((resolve) => {
+      const child = spawn(process.execPath, runnerArgs, {
+        cwd: backendRoot,
+        stdio: 'inherit',
+        env: {
+          ...process.env,
+          NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import ${isolateEntry}`]
+            .filter(Boolean)
+            .join(' '),
+        },
+      });
+      child.on('exit', (code) => resolve(code ?? 1));
+      child.on('error', (err) => {
+        console.error('[test-runner] 启动测试进程失败：', err);
+        resolve(1);
+      });
     });
-  });
+  }
+
+  for (const file of bypassFiles) {
+    if (exitCode !== 0) break;
+    exitCode = await runBypassFile(file);
+  }
 
   await cleanup();
-  process.exit(code);
+  process.exit(exitCode);
 }
 
 async function cleanup() {

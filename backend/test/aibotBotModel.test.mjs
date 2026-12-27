@@ -65,13 +65,13 @@ describe('AibotBot 模型(集团级机器人凭证)', () => {
       await AibotBot.create({ userId, botId, botSecret: 's1', label: '唯一索引测试机A' });
       await assert.rejects(
         () => AibotBot.create({ userId, botId, botSecret: 's2', label: '唯一索引测试机B' }),
-        /duplicate key|E11000|unique/i,
+        /duplicate key|E11000|unique|重复键/i,
         '同账号重复登记必须被拒绝',
       );
       // 跨账号同 botId 也必须拒绝:两账号同凭证会在 daemon 建两条长连接互踢
       await assert.rejects(
         () => AibotBot.create({ userId: oid(), botId, botSecret: 's3', label: '唯一索引测试机C' }),
-        /duplicate key|E11000|unique/i,
+        /duplicate key|E11000|unique|重复键/i,
         '跨账号同 botId 重复登记必须被拒绝',
       );
       // shared 标记可写入
