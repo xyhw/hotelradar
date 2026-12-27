@@ -31,6 +31,7 @@ npm test
 - 绝不连生产库：运行器与用例统一从 `MONGODB_URI` / `MONGO_TEST_URI` 取地址，默认指向测试实例。`backend/.env.example` 的 `MONGODB_URI` 指向的是业务库，不要用它来跑测试。
 - 按文件隔离数据库：`backend/test-support/isolate-db.mjs` 经 `--import` 在每个测试子进程加载，把 URI 里的数据库名改写为“基础名 + 文件 tag”。这样多个 `.test.mjs` 并行 `dropDatabase()` / `deleteMany()` 不会互相串数据（此前随机失败即此原因）。关闭隔离（排查用）：`TEST_DB_ISOLATION=off npm test`。
 - 复用外部 Mongo（CI）：设置 `MONGO_TEST_URI` 即可跳过内存实例，例如 `MONGO_TEST_URI=mongodb://127.0.0.1:27018/hotelradar_test npm test`；也可复制 `backend/.env.test.example` 为 `backend/.env.test` 填写（运行器会自动加载）。
+- 复用本地/外部 PostgreSQL：设置 `DB_DRIVER=postgres` 与 `PG_URL` 后，`npm test` 会跳过内存 MongoDB 并自动确保 schema 就绪，例如 `DB_DRIVER=postgres PG_URL=postgres://postgres@127.0.0.1:5432/hotelradar_test npm test`（`TEST_CLI_ARGS` 用法不变；PG 模式不按文件隔离数据库，全量建议逐文件串行执行）。
 - 只跑部分文件：`TEST_CLI_ARGS="test/api-smoke.test.mjs" npm test`。
 - 绕过运行器：`npm run test:direct`（等价 `node --test`），要求已自行准备好 Mongo。
 

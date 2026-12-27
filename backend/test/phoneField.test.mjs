@@ -5,8 +5,14 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import jwt from 'jsonwebtoken';
+import { createServer } from 'node:http';
+import express from 'express';
 import mongoose from 'mongoose';
 
+import authRoutes from '../src/routes/auth.mjs';
+import UserModel from '../src/models/User.mjs';
+import { connectTestDb, disconnectTestDb, isPg } from '../test-support/db.mjs';
 import { normalizePhone, isValidPhone } from '../src/util/phone.mjs';
 import '../src/models/User.mjs';
 import { rawMongooseModel } from '../test-support/db.mjs';
@@ -57,5 +63,37 @@ describe('手机号字段契约', () => {
 
   it('toUserPayload：下发 phone 供 H5 回显', () => {
     assert.ok(/toUserPayload[\s\S]*?phone: user\.phone/.test(authSource), 'payload 须含 phone');
+  });
+
+  it('PATCH /profile：传空手机号必须真正清除数据库绑定', async () => {
+    if (!isPg) return;
+    await connectTestDb();
+    const user = await UserModel.create({
+      username: `phone-clear-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      phone: '13510300720',
+    });
+
+    const app = express();
+    app.use(express.json());
+    app.use('/api/auth', authRoutes);
+    const server = createServer(app);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const token = jwt.sign({ userId: String(user._id) }, process.env.JWT_SECRET || 'dev_secret');
+    const response = await fetch(`${base}/api/auth/profile`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ nickname: user.nickname, phone: '' }),
+    });
+    await new Promise((resolve) => server.close(resolve));
+    assert.equal(response.status, 200);
+
+    const stored = await UserModel.findById(user._id).lean();
+    assert.equal(stored.phone ?? undefined, undefined, 'phone 字段应被删除而非保留旧值');
+    await UserModel.deleteOne({ _id: user._id });
+    await disconnectTestDb();
   });
 });

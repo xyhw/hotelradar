@@ -495,7 +495,8 @@ export function createModel(table, opts = {}) {
      * 调用方据此降级或改用专用查询（绝不静默返回错误数据）。
      */
     async aggregate(pipeline = []) {
-      const { sql, values } = translatePipeline(table, pipeline);
+      const jsonbSet = await getJsonbColumns(table);
+      const { sql, values } = translatePipeline(table, pipeline, jsonbSet);
       const res = await query(sql, values);
       return res.rows.map((r) => {
         // 聚合结果的列名已是 snake，转回驼峰；_id 保持
@@ -558,6 +559,12 @@ async function buildSet(update = {}, table) {
       i += 2;
     }
     sets.push(`"${column}" = ${expr}`);
+  }
+  for (const [k, value] of Object.entries(update.$unset || {})) {
+    if (value === undefined) continue;
+    const column = snake(k);
+    if (tableColumns && !tableColumns.has(column)) continue;
+    sets.push(`"${column}" = NULL`);
   }
   for (const [k, v] of Object.entries(update.$inc || {})) {
     const c = snake(k);

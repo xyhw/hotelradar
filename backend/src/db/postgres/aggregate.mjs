@@ -93,9 +93,10 @@ function expr(node, alias) {
  * 把聚合管道翻译为 SQL。
  * @param {string} table
  * @param {Array} pipeline
+ * @param {Set<string>|null} jsonbSet 该表的 jsonb 列名集合（蛇形），供 $match 按 JSONB 语义绑定参数
  * @returns {{ sql: string, values: any[] }}
  */
-export function translatePipeline(table, pipeline) {
+export function translatePipeline(table, pipeline, jsonbSet = null) {
   let where = 'TRUE';
   let groupBy = null;
   let having = null;
@@ -128,7 +129,7 @@ export function translatePipeline(table, pipeline) {
     }
 
     if (op === '$match') {
-      const built = buildWhere(arg, idx);
+      const built = buildWhere(arg, idx, jsonbSet);
       where = where === 'TRUE' ? built.sql : `(${where}) AND (${built.sql})`;
       values.push(...built.values);
       idx += built.values.length;

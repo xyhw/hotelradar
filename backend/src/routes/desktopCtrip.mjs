@@ -61,6 +61,8 @@ export function createDesktopCtripRouter({ deps = {} } = {}) {
   const jobModel = deps.jobModel || ScrapeJob;
   const persist = deps.persist || persistLocalCtripScrape;
   const auth = deps.authenticate || authenticate;
+  const spawnCompetitor = deps.spawnCompetitorJob || spawnCompetitorJob;
+  const spawnFuture = deps.spawnFuture7dJob || spawnFuture7dJob;
 
   router.post('/collect', auth, async (req, res, next) => {
     try {
@@ -154,22 +156,38 @@ export function createDesktopCtripRouter({ deps = {} } = {}) {
       } else if (!payload.rooms?.length) {
         return res.status(400).json({ error: '未识别到有效房型价格' });
       }
-      const hotel = await monitorModel.findOne({ userId: req.user._id, providerId: 'ctrip', providerHotelId: payload.hotelId }).lean();
-      if (!hotel) {
+      const subscriberIds = Array.isArray(job.sharedUserIds) && job.sharedUserIds.length
+        ? job.sharedUserIds
+        : [req.user._id];
+      const subscriberHotels = (await monitorModel.find({
+        userId: { $in: subscriberIds },
+        providerId: 'ctrip',
+        providerHotelId: payload.hotelId,
+      }).lean());
+      const primaryHotel = subscriberHotels.find((item) => String(item.userId) === String(req.user._id));
+      if (!primaryHotel) {
         await jobModel.updateOne({ _id: job._id }, { $set: { status: 'failed', finishedAt: new Date(), errorCode: 'HOTEL_NOT_MONITORED', errorMessage: '酒店未加入监控' } });
         return res.status(409).json({ error: '请先将当前携程酒店加入我的酒店', code: 'HOTEL_NOT_MONITORED' });
       }
-      const idempotencyKey = `${req.user._id}:${payload.idempotencyKey}`;
-      const existing = await recordModel.findOne({ userId: req.user._id, 'localClient.idempotencyKey': idempotencyKey }).lean();
-      await backfillHotelCoords(monitorModel, hotel, payload.lat, payload.lng);
-      const saved = existing || await persist({
-        user: req.user,
-        hotel,
-        payload: {
-          ...payload,
-          localClient: { idempotencyKey, clientInstanceId: payload.clientInstanceId, clientVersion: payload.clientVersion, parserVersion: payload.parserVersion },
-        },
-      });
+      await backfillHotelCoords(monitorModel, primaryHotel, payload.lat, payload.lng);
+      const savedByUser = new Map();
+      for (const [index, hotel] of subscriberHotels.entries()) {
+        const user = { _id: hotel.userId };
+        const idempotencyKey = `${user._id}:${payload.idempotencyKey}`;
+        const existing = await recordModel.findOne({ userId: user._id, 'localClient.idempotencyKey': idempotencyKey }).lean();
+        const saved = existing || await persist({
+          user,
+          hotel,
+          payload: {
+            ...payload,
+            localClient: { idempotencyKey, clientInstanceId: payload.clientInstanceId, clientVersion: payload.clientVersion, parserVersion: payload.parserVersion },
+          },
+        });
+        savedByUser.set(String(user._id), saved);
+      }
+      const saved = savedByUser.get(String(req.user._id));
+      const allSavedRecords = [...savedByUser.values()];
+      const primaryUser = { _id: req.user._id };
       const finishedAt = new Date();
       await jobModel.updateOne({ _id: job._id }, {
         $set: {
@@ -183,12 +201,12 @@ export function createDesktopCtripRouter({ deps = {} } = {}) {
       });
       // 派生：竞争圈补采 + 未来7天（与云端主采成功后一致，保证三源同构）
       try {
-        await spawnCompetitorJob(job, req.user, hotel, saved);
-        await spawnFuture7dJob(job, req.user, hotel, [saved]);
+        await spawnCompetitor(job, primaryUser, primaryHotel, saved);
+        await spawnFuture(job, req.user, primaryHotel, allSavedRecords);
       } catch (e) {
         console.error('[desktop-ctrip] 派生任务失败:', e?.message || e);
       }
-      res.json({ ok: true, duplicate: !!existing, recordId: saved._id, summary: { roomCount: saved.rooms?.length || 0, minPrice: saved.minPrice, checkIn: saved.checkIn } });
+      res.json({ ok: true, recordId: saved._id, summary: { roomCount: saved.rooms?.length || 0, minPrice: saved.minPrice, checkIn: saved.checkIn } });
     } catch (err) { next(err); }
   });
 

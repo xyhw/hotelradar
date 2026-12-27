@@ -20,9 +20,15 @@ const payload = { idempotencyKey: 'test-key-1234567890', clientInstanceId: 'wind
 function deps(overrides = {}) {
   return {
     authenticate: (req, _res, next) => { req.user = { _id: 'user1' }; next(); },
-    monitorModel: { findOne: () => ({ lean: async () => ({ hotelId: 'ctrip:123', providerHotelId: '123', name: '测试酒店' }) }) },
+    monitorModel: {
+      findOne: () => ({ lean: async () => ({ hotelId: 'ctrip:123', providerHotelId: '123', name: '测试酒店' }) }),
+      find: () => ({ lean: async () => [] }),
+    },
     recordModel: { findOne: () => ({ lean: async () => null }) },
     persist: async ({ payload: value }) => ({ _id: 'record1', rooms: [{ name: '大床房' }], minPrice: 399, checkIn: value.checkIn }),
+    spawnCompetitorJob: async () => {},
+    spawnFuture7dJob: async () => {},
+    jobModel: { findOne: () => ({ lean: async () => null }), updateOne: async () => ({ matchedCount: 1 }) },
     ...overrides,
   };
 }
@@ -66,6 +72,7 @@ test('accepts new /hotels/detail?hotelId= detail URLs and rejects mismatched ids
 test('回写本店坐标：采集带 lat/lng 且本店坐标为空时写入 MonitorList', async () => {
   let updated = null;
   const injected = deps({
+    authenticate: (req, _res, next) => { req.user = { _id: '685123456789012345678901' }; next(); },
     monitorModel: {
       findOne: () => ({ lean: async () => ({ _id: 'hotel-doc-1', hotelId: 'ctrip:123', providerHotelId: '123', name: '测试酒店', lat: null, lng: null }) }),
       updateOne: async (filter, update) => { updated = { filter, update }; return { ok: 1 }; },
@@ -141,4 +148,78 @@ test('accepts constrained visible room prices without an API response', async ()
     assert.equal(response.status, 201);
     assert.equal(persisted.rooms[0].rates[0].price, 202);
   });
+});
+
+test('shared job completion persists a snapshot for every subscriber', async () => {
+  const job = {
+    _id: 'job-shared',
+    userId: 'primary-user',
+    providerId: 'ctrip',
+    hotelId: 'ctrip:123',
+    source: 'scheduler',
+    sharedUserIds: ['685123456789012345678901', '685123456789012345678902'],
+  };
+  const hotels = [
+    { _id: 'primary-hotel', userId: '685123456789012345678901', hotelId: 'ctrip:123', providerHotelId: '123', name: '测试酒店' },
+    { _id: 'secondary-hotel', userId: '685123456789012345678902', hotelId: 'ctrip:123', providerHotelId: '123', name: '测试酒店' },
+  ];
+  const monitorQueries = [];
+  const persistedUsers = [];
+  const persistedHotels = [];
+  const idempotencyKeys = [];
+  const competitorUsers = [];
+  let futureRecords = null;
+  const jobUpdates = [];
+
+  const injected = deps({
+    authenticate: (req, _res, next) => { req.user = { _id: '685123456789012345678901' }; next(); },
+    monitorModel: {
+      findOne: () => ({ lean: async () => hotels[0] }),
+      find: (filter) => {
+        monitorQueries.push(filter);
+        return { lean: async () => hotels };
+      },
+      updateOne: async () => ({ matchedCount: 1 }),
+    },
+    recordModel: {
+      findOne: () => ({ lean: async () => null }),
+    },
+    persist: async ({ user, hotel, payload }) => {
+      persistedUsers.push(String(user._id));
+      persistedHotels.push(hotel._id);
+      idempotencyKeys.push(payload.localClient.idempotencyKey);
+      return { _id: `record-${user._id}`, rooms: [{ name: '大床房' }], minPrice: 399, checkIn: payload.checkIn };
+    },
+    spawnCompetitorJob: async (_job, user) => { competitorUsers.push(String(user._id)); },
+    spawnFuture7dJob: async (_job, _user, _hotel, records) => { futureRecords = records; },
+    jobModel: {
+      findOne: () => ({ lean: async () => job }),
+      updateOne: async (filter, update) => { jobUpdates.push({ filter, update }); return { matchedCount: 1 }; },
+    },
+  });
+
+  await withServer(createDesktopCtripRouter({ deps: injected }), async (base) => {
+    const response = await fetch(`${base}/api/desktop/ctrip/jobs/job-shared/complete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ...payload, roomList: null, rooms: [{ roomType: '大床房', rates: [{ name: '页面当前价', price: 399, quota: null }] }] }),
+    });
+    const body = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body));
+  });
+
+  assert.deepEqual(monitorQueries, [{
+    userId: { $in: ['685123456789012345678901', '685123456789012345678902'] },
+    providerId: 'ctrip',
+    providerHotelId: '123',
+  }]);
+  assert.deepEqual(persistedUsers, ['685123456789012345678901', '685123456789012345678902']);
+  assert.deepEqual(persistedHotels, ['primary-hotel', 'secondary-hotel']);
+  assert.deepEqual(idempotencyKeys, [
+    '685123456789012345678901:test-key-1234567890',
+    '685123456789012345678902:test-key-1234567890',
+  ]);
+  assert.deepEqual(competitorUsers, ['685123456789012345678901']);
+  assert.deepEqual(futureRecords.map((record) => record._id), ['record-685123456789012345678901', 'record-685123456789012345678902']);
+  assert.equal(jobUpdates[0]?.update.$set.status, 'success');
 });

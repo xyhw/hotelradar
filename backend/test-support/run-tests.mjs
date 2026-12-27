@@ -6,6 +6,7 @@
 //   1) 若未提供外部 MONGO_TEST_URI，则用 mongodb-memory-server 启动一个内存 MongoDB，
 //      默认监听 27018（与历史测试约定一致）。
 //   2) 设置 MONGODB_URI / MONGO_TEST_URI 指向该实例，确保用例绝不连到生产库。
+//      DB_DRIVER=postgres 且配置 PG_URL 时跳过内存 MongoDB，改为确保 PG schema 就绪。
 //   3) 通过 NODE_OPTIONS=--import ./test-support/isolate-db.mjs 让每个测试文件
 //      使用独立数据库名（并行安全）。
 //   4) 以 child_process 方式运行 `node --test`（隔离 preload 经 NODE_OPTIONS 注入），
@@ -14,6 +15,7 @@
 // 用法：
 //   npm test                       # 自包含（推荐）
 //   MONGO_TEST_URI=mongodb://... npm test   # 复用已有 Mongo（CI service 容器）
+//   DB_DRIVER=postgres PG_URL=postgres://... npm test   # 复用已有 PostgreSQL（跳过 Mongo）
 //   TEST_CLI_ARGS="test/foo.test.mjs" npm test   # 仅跑指定文件
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -30,6 +32,17 @@ function log(msg) {
 }
 
 let memoryServer = null;
+
+function isPostgresMode() {
+  return String(process.env.DB_DRIVER || '').toLowerCase() === 'postgres' && !!process.env.PG_URL;
+}
+
+async function ensurePostgresSchema() {
+  const { ensureSchema } = await import('../src/db/index.mjs');
+  await ensureSchema();
+  const { closePostgres } = await import('../src/db/postgres/connection.mjs');
+  await closePostgres();
+}
 
 async function loadEnvFile() {
   // 可选：backend/.env.test（如复制 .env.test.example 而来），用于复用外部 Mongo/CI
@@ -76,7 +89,12 @@ function buildArgs() {
 
 async function run() {
   await loadEnvFile();
-  await ensureMongo();
+  if (isPostgresMode()) {
+    log('DB_DRIVER=postgres 且已配置 PG_URL，跳过内存 MongoDB，确保 PostgreSQL schema 就绪');
+    await ensurePostgresSchema();
+  } else {
+    await ensureMongo();
+  }
 
   const args = buildArgs();
   log(`node ${args.join(' ')}`);

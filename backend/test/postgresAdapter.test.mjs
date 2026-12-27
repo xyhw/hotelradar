@@ -91,6 +91,13 @@ describe('postgres adapter', { skip: skip ? '未配置 PG_URL' : false }, () => 
     assert.equal(row.value.jj_pc, 300);
   });
 
+  it('updateOne 支持 $unset 并将字段置为 NULL', async () => {
+    const u = await PgUser.create({ username: 'unset-user', phone: '13510300720', passwordHash: 'SECRET' });
+    await PgUser.updateOne({ _id: u._id }, { $unset: { phone: '' } });
+    const row = await PgUser.findById(u._id).lean();
+    assert.equal(row.phone ?? undefined, undefined);
+  });
+
   it('JSONB 列支持字符串/数字/布尔值读写', async () => {
     const { PgSystemConfig } = await import('../src/db/postgres/models.mjs');
     await PgSystemConfig.updateOne(
@@ -145,7 +152,7 @@ describe('postgres adapter', { skip: skip ? '未配置 PG_URL' : false }, () => 
   });
 
   it('唯一约束生效', async () => {
-    await assert.rejects(() => PgUser.create({ username: 't1' }), /duplicate|unique/i);
+    await assert.rejects(() => PgUser.create({ username: 't1' }), /duplicate|unique|重复键/i);
   });
 
   it('链式 sort/limit 生效', async () => {
@@ -351,6 +358,68 @@ describe('postgres adapter', { skip: skip ? '未配置 PG_URL' : false }, () => 
     const s1Dislike = rows.find((r) => r._id?.signal === 's1' && r._id?.feedback === 'dislike');
     assert.equal(s1Like.count, 1);
     assert.equal(s1Dislike.count, 1);
+  });
+
+  it('聚合：$match 中 JSONB 列 $ne: [] 按 JSONB 语义过滤（admin/stats 反馈归因）', async () => {
+    const PgAiAdviceFeedback = (await import('../src/db/postgres/models.mjs')).PgAiAdviceFeedback;
+    const userId = 'agg-jsonb-feedback-user';
+    await PgAiAdviceFeedback.create({
+      userId, hotelId: 'agg-jsonb-feedback-empty', feedback: 'like',
+      reasonSignals: [], patternKeys: [],
+    });
+    await PgAiAdviceFeedback.create({
+      userId, hotelId: 'agg-jsonb-feedback-nonempty', feedback: 'like',
+      reasonSignals: ['price_up', 'stock_low'], patternKeys: ['p1'],
+    });
+
+    const [reasonCount, signalRows, patternRows] = await Promise.all([
+      PgAiAdviceFeedback.aggregate([
+        { $match: { userId, reasonSignals: { $exists: true, $ne: [] } } },
+        { $count: 'total' },
+      ]),
+      PgAiAdviceFeedback.aggregate([
+        { $match: { userId, reasonSignals: { $exists: true, $ne: [] } } },
+        { $unwind: '$reasonSignals' },
+        { $group: { _id: { signal: '$reasonSignals', feedback: '$feedback' }, count: { $sum: 1 } } },
+      ]),
+      PgAiAdviceFeedback.aggregate([
+        { $match: { userId, patternKeys: { $exists: true, $ne: [] } } },
+        { $unwind: '$patternKeys' },
+        { $group: { _id: { pattern: '$patternKeys', feedback: '$feedback' }, count: { $sum: 1 } } },
+      ]),
+    ]);
+
+    // 修复前：[] 被 pg 序列化为 {}，与 jsonb 空对象比较恒不相等，空数组记录被错误命中
+    assert.equal(reasonCount[0]?.total, 1, '空数组记录不应命中 $ne: []');
+    assert.deepEqual(signalRows.map((r) => r._id?.signal).sort(), ['price_up', 'stock_low']);
+    assert.deepEqual(patternRows.map((r) => r._id?.pattern), ['p1']);
+  });
+
+  it('聚合：$match 中 JSONB 列 $ne: [] 与 $or 组合（admin/monitors 主形态过滤）', async () => {
+    const PgScrapeRecord = (await import('../src/db/postgres/models.mjs')).PgScrapeRecord;
+    const hotelId = 'agg-jsonb-monitor-hotel';
+    const base = { userId: 'agg-jsonb-monitor-user', hotelId, providerId: 'ctrip', providerHotelId: '1', date: '2026-12-19' };
+    await PgScrapeRecord.create({ ...base, nearby: [], futurePrices: [] });
+    await PgScrapeRecord.create({ ...base, nearby: [{ name: '竞对A' }], futurePrices: [] });
+    await PgScrapeRecord.create({ ...base, nearby: [], futurePrices: [{ date: '2026-12-20', minPrice: 250 }] });
+    await PgScrapeRecord.create({ ...base, nearby: [], futurePrices: [], raw: { source: 'full' } });
+
+    const rows = await PgScrapeRecord.aggregate([
+      {
+        $match: {
+          hotelId: { $in: [hotelId] },
+          $or: [
+            { nearby: { $exists: true, $ne: [] } },
+            { futurePrices: { $exists: true, $ne: [] } },
+            { raw: { $exists: true } },
+          ],
+        },
+      },
+      { $group: { _id: '$hotelId', count: { $sum: 1 } } },
+    ]);
+
+    // 修复前：nearby/futurePrices 的空数组被当成非空（与 {} 比较），非主形态记录也被错误计入
+    assert.equal(rows[0]?.count, 3, '只有 nearby/futurePrices 非空或 raw 存在的记录应命中');
   });
 
   it('实例方法 save()：变更写回（业务大量使用）', async () => {

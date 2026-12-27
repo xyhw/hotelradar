@@ -325,9 +325,10 @@ router.post('/me/wecom-bot/test', authenticate, async (_req, res) => {
 router.patch('/profile', authenticate, async (req, res, next) => {
   try {
     const { nickname, avatarUrl } = req.body;
-    const update = {};
-    if (nickname !== undefined) update.nickname = nickname;
-    if (avatarUrl !== undefined) update.avatarUrl = avatarUrl;
+    const set = {};
+    const unset = {};
+    if (nickname !== undefined) set.nickname = nickname;
+    if (avatarUrl !== undefined) set.avatarUrl = avatarUrl;
     // 手机号（非必填，2026-10-26）：老用户后补绑定，用于飞书机器人自动匹配；传空串/null 清除绑定。
     if (req.body?.phone !== undefined) {
       const phone = normalizePhone(req.body?.phone);
@@ -337,12 +338,15 @@ router.patch('/profile', authenticate, async (req, res, next) => {
       if (phone) {
         const exists = await User.findOne({ phone, _id: { $ne: req.user._id } });
         if (exists) return res.status(409).json({ error: '手机号已被绑定' });
-        update.phone = phone;
+        set.phone = phone;
       } else {
-        update.phone = undefined; // 清除绑定（sparse 索引下不占唯一位）
+        unset.phone = '';
       }
     }
-    await User.findByIdAndUpdate(req.user._id, update);
+    const update = {};
+    if (Object.keys(set).length) update.$set = set;
+    if (Object.keys(unset).length) update.$unset = unset;
+    if (Object.keys(update).length) await User.findByIdAndUpdate(req.user._id, update);
     res.json({ ok: true });
   } catch (err) {
     next(err);
