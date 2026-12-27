@@ -19,6 +19,11 @@
     <div class="app-shell">
     <div class="shell-ornament shell-ornament-a" aria-hidden="true" />
     <div class="shell-ornament shell-ornament-b" aria-hidden="true" />
+    <div v-if="showPageNavigation" class="page-navigation" aria-label="页面导航">
+      <button type="button" @click="goBack">‹ 返回</button>
+      <router-link v-if="route.path !== '/'" to="/">首页</router-link>
+      <router-link v-if="route.path !== '/profile'" to="/profile">我的</router-link>
+    </div>
     <router-view />
     </div>
   </div>
@@ -58,6 +63,13 @@ const updateButtonLabel = computed(() => ({
 const route = useRoute()
 const router = useRouter()
 const desktop = isDesktopApp()
+// Teleport 到 body 的所有弹层共用桌面内容边界，手机端不设置此类。
+if (typeof document !== 'undefined') document.body.classList.toggle('hotelradar-desktop', desktop)
+const showPageNavigation = computed(() => !['/login', '/reset-password', '/verify-email', '/auth/callback'].includes(route.path) && !route.path.startsWith('/admin'))
+function goBack() {
+  if (router.options.history.state.back) router.back()
+  else router.push(route.path.startsWith('/circle/') ? '/circle' : route.path.startsWith('/decision/') ? '/decision' : '/profile')
+}
 let unlistenCollected: any = null
 let unlistenLoginExpired: any = null
 let updateCheckTimer: ReturnType<typeof window.setTimeout> | null = null
@@ -122,6 +134,13 @@ const showTabbar = computed(() => {
   position: relative;
 }
 
+.page-navigation { display: flex; gap: 16px; align-items: center; padding: 12px 16px 0; position: relative; z-index: 1; }
+.page-navigation button, .page-navigation a { border: 0; background: transparent; padding: 6px 0; color: var(--accent-primary); font: inherit; font-size: 14px; text-decoration: none; cursor: pointer; }
+/* body 上的弹层包含 Teleport 和非 Teleport 两类；统一约束底部面板及遮罩，保留桌面导航可操作。 */
+body.hotelradar-desktop .van-popup--bottom,
+body.hotelradar-desktop .van-overlay { left: 236px !important; right: 0; width: calc(100% - 236px) !important; box-sizing: border-box; }
+body.hotelradar-desktop .van-dialog { left: calc(50% + 118px); max-width: calc(100% - 260px); }
+body.hotelradar-desktop .detail-mask { left: 236px; }
 .app-layout.is-desktop { min-height: 100vh; padding-left: 236px; }
 .desktop-nav { position: fixed; z-index: 30; inset: 0 auto 0 0; width: 236px; display: flex; flex-direction: column; gap: 8px; padding: 28px 16px 20px; color: #1e293b; background: #fff; border-right: 1px solid #e5e7eb; box-shadow: 4px 0 24px rgba(15, 23, 42, .06); }
 .desktop-brand { display: flex; gap: 10px; align-items: center; padding: 0 8px 28px; }

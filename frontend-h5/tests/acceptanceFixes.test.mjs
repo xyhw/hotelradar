@@ -1,0 +1,42 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { priceFluctuation, priceChange } from '../src/utils/priceFluctuation.mjs'
+
+const read = (p) => readFileSync(new URL(p, import.meta.url), 'utf8')
+
+test('Ctrip daily history shows price fluctuation instead of stock claims', () => {
+  const workspace = read('../src/pages/HotelWorkspace.vue')
+  assert.ok(workspace.includes('v-if="isCtrip" class="ok-badge"'))
+  assert.ok(workspace.includes('priceFluctuation(d.scrapes.map(s => s.minPrice))'))
+  assert.ok(workspace.includes('v-if="isCtrip" class="scrape-stock"'))
+  assert.ok(workspace.includes('priceChange(s.minPrice, d.scrapes[idx + 1]?.minPrice)'))
+  assert.equal(priceFluctuation([200, 220, 210]), '价格波动 10%')
+  assert.equal(priceFluctuation([200]), '样本不足')
+  assert.equal(priceChange(210, 200), '较上次 +¥10')
+  assert.equal(priceChange(200, 210), '较上次 -¥10')
+})
+
+test('configured competitors remain named while compare data is empty', () => {
+  const hub = read('../src/pages/CompetitorHub.vue')
+  assert.ok(hub.includes('pendingCompetitors'))
+  assert.ok(hub.includes('hotel.name || hotel.hotelName || hotel.hotelId'))
+  assert.ok(hub.includes('等待采集价格'))
+})
+
+test('Ctrip competitor/search flow is explicit and candidate refresh is hidden', () => {
+  const competitors = read('../src/pages/Competitors.vue')
+  const search = read('../src/pages/Search.vue')
+  assert.match(competitors, /v-if="!isCtrip"[^>]*@click="refreshCandidates"/)
+  assert.ok(search.includes('不会自动推荐附近酒店'))
+  assert.ok(search.includes('管理竞争圈酒店'))
+})
+
+test('desktop shared navigation and popup viewport reserve the 236px sidebar', () => {
+  const app = read('../src/App.vue')
+  const workspace = read('../src/pages/HotelWorkspace.vue')
+  assert.ok(app.includes('page-navigation'))
+  assert.ok(app.includes('hotelradar-desktop'))
+  assert.ok(app.includes('calc(100% - 236px)'))
+  assert.ok(workspace.includes('添加我的酒店'))
+})

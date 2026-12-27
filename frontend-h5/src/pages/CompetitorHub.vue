@@ -22,7 +22,7 @@
       <div class="empty-guide">
         <div class="empty-icon">⚔️</div>
         <div class="empty-title">先添加你的酒店</div>
-        <div class="empty-desc">添加我的酒店后，系统会自动建立周边竞争圈</div>
+        <div class="empty-desc">添加我的酒店后可配置竞争圈；携程酒店请在「管理竞对」中逐家添加</div>
         <van-button type="primary" round to="/search">添加我的酒店</van-button>
       </div>
     </div>
@@ -49,9 +49,16 @@
           </van-button>
         </div>
 
+        <div v-if="pendingCompetitors.length" class="pending-competitors">
+          <div v-for="hotel in pendingCompetitors" :key="hotel.hotelId" class="pending-competitor">
+            <span>{{ hotel.name || hotel.hotelName || hotel.hotelId }}</span>
+            <span class="count-tag">已加入 · 等待采集价格</span>
+          </div>
+        </div>
+
         <!-- 有竞对时渲染收益指标列表 -->
         <CompetitorOverviewList
-          v-else
+          v-if="hasCompetitors"
           :items="competitorOverviewItems"
           :my-price="myCurrentPrice"
           @drill="goDetail"
@@ -107,7 +114,7 @@
       </div>
 
       <!-- 6. PRO：库存/满房率对比 -->
-      <div v-if="hasCompetitors" class="card">
+      <div v-if="hasCompetitors && !isCtrip" class="card">
         <div class="section-title">库存/满房率对比</div>
         <template v-if="stockCompare">
           <StockCompare :rows="stockCompare.rows" />
@@ -181,6 +188,8 @@ const configuredCompetitors = computed(() => (
   Array.isArray(currentHotel.value?.competitorHotels) ? currentHotel.value.competitorHotels : []
 ))
 const hasConfiguredCompetitors = computed(() => configuredCompetitors.value.length > 0)
+const pendingCompetitors = computed(() => configuredCompetitors.value.filter((hotel: any) => !matrixRows.value.some(row => !row.isMine && String(row.hotelId) === String(hotel.hotelId))))
+const isCtrip = computed(() => String(currentHotel.value?.providerId || currentHotel.value?.provider || '').toLowerCase() === 'ctrip' || currentHotelId.value.startsWith('ctrip:'))
 
 // 本店今日起步价
 const myCurrentPrice = computed<number | null>(() => {
@@ -351,6 +360,9 @@ onMounted(async () => {
   font-size: 12px;
   color: var(--text-muted);
 }
+
+.pending-competitors { display: grid; gap: 10px; margin-top: 12px; }
+.pending-competitor { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding: 12px; border: 1px solid var(--surface-border); border-radius: 8px; }
 
 .no-comp-box {
   display: flex;

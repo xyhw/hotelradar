@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import { DEFAULT_PLAN_DEFINITIONS, resolveActivePlan, mergePlanDefinition } from '../src/services/entitlements.mjs';
-import { getScrapeIntervalMinAsync, checkScrapeWindowAsync } from '../src/utils/scheduleHelper.mjs';
+import { getScrapeIntervalMinAsync, checkScrapeWindowAsync, getScrapeBusinessHour, getScrapeBusinessDate, getScrapeBusinessDayBounds } from '../src/utils/scheduleHelper.mjs';
 
 const schedulerSrc = readFileSync(new URL('../src/services/scheduler.mjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 
@@ -62,6 +62,15 @@ test('checkScrapeWindowAsync 支持传入 entitlements（按套餐窗口判定�
   const dayPlan = { scrapeWindowStart: 2, scrapeWindowEnd: 6, scrapeWindow2Start: 8, scrapeWindow2End: 12 };
   assert.equal(await checkScrapeWindowAsync(dayPlan, 3), false, '03:00 在夜间停采窗口');
   assert.equal(await checkScrapeWindowAsync(dayPlan, 13), true, '13:00 不在任一停采窗口');
+});
+
+test('采集业务时区固定为 Asia/Shanghai，不受进程 TZ 影响', () => {
+  assert.equal(getScrapeBusinessHour(new Date('2026-12-27T04:17:00.000Z')), 12);
+  assert.equal(getScrapeBusinessHour(new Date('2026-12-27T18:00:00.000Z')), 2);
+  assert.equal(getScrapeBusinessDate(new Date('2026-12-27T16:30:00.000Z')), '2026-12-28');
+  const { start, end } = getScrapeBusinessDayBounds(new Date('2026-12-27T16:30:00.000Z'));
+  assert.equal(start.toISOString(), '2026-12-27T16:00:00.000Z');
+  assert.equal(end.toISOString(), '2026-12-28T15:59:59.999Z');
 });
 
 test('scheduler 源码：不再用原始 user.plan 直读间隔，且走 getUserEntitlements', () => {

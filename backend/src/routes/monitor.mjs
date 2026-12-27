@@ -18,6 +18,7 @@ import { getUserEntitlements } from '../services/entitlements.mjs';
 import { normalizeProviderContext } from '../services/providerCatalog.mjs';
 import { buildNearbyDisplayItem, buildNearbyDisplayRows, resolveNearbySourceRows } from '../services/nearbyContext.mjs';
 import dayjs from 'dayjs';
+import { getScrapeBusinessDayBounds } from '../utils/scheduleHelper.mjs';
 
 const router = Router();
 
@@ -185,25 +186,37 @@ router.post('/refresh',
       // B4：响应携带当日配额（对齐 llmMeta.quota 口径），前端弹窗展示剩余次数；超限文案带升级引导
       let quota = null;
       if (Number.isFinite(dailyLimit) && dailyLimit > 0) {
-        const dayStart = dayjs().startOf('day').toDate();
+        const { start: dayStart, end: dayEnd } = getScrapeBusinessDayBounds();
         const used = await OperationLog.countDocuments({
           userId: req.user._id,
           action: 'scrape.trigger',
-          createdAt: { $gte: dayStart },
+          createdAt: { $gte: dayStart, $lte: dayEnd },
           result: 'success',
         });
-        quota = { limit: dailyLimit, used: used + 1, remaining: Math.max(dailyLimit - used - 1, 0), resetAt: dayjs().endOf('day').toISOString() };
+        quota = { limit: dailyLimit, used: used + 1, remaining: Math.max(dailyLimit - used - 1, 0), resetAt: dayEnd.toISOString() };
         if (used >= dailyLimit) {
           const upgradeHint = entitlements?.code === 'free' ? '升级专业版可解锁更多次数' : '升级连锁版可解锁更多次数';
           return res.status(429).json({
             error: `今日立即采集次数已用完（${dailyLimit} 次/日），${upgradeHint}`,
-            quota: { limit: dailyLimit, used, remaining: 0, exhausted: true, resetAt: dayjs().endOf('day').toISOString() },
+            quota: { limit: dailyLimit, used, remaining: 0, exhausted: true, resetAt: dayEnd.toISOString() },
           });
         }
       }
 
-      triggerScrape(req.user, hotels, { manual: true }).catch(e => console.error('[scrape]', e.message));
-      res.json({ ok: true, message: `已触发立即采集（${hotels.length} 家），结果将在1-3分钟内更新`, quota });
+      const jobIds = await triggerScrape(req.user, hotels, { manual: true });
+      if (!Array.isArray(jobIds) || jobIds.length !== hotels.length) {
+        const queued = Array.isArray(jobIds) ? jobIds.length : 0;
+        throw Object.assign(
+          new Error(`立即采集任务未完整入队：请求 ${hotels.length} 家，成功入队 ${queued} 家${queued ? '；已入队任务仍会执行，请勿立即重复点击' : ''}`),
+          { status: 503 },
+        );
+      }
+      res.json({
+        ok: true,
+        message: `立即采集任务已入队（${jobIds.length} 家），结果通常在1-3分钟内更新`,
+        jobIds,
+        quota,
+      });
     } catch (err) { next(err); }
   }
 );

@@ -29,6 +29,8 @@ function formatGap(gap: { abs: number; pct: number } | null) {
 }
 
 function formatStock(item: CompetitorRevenueItem) {
+  if (/^ctrip:/i.test(item.hotelId)) return { text: '携程不提供库存', class: 'normal' }
+  if (item.soldOutRate == null) return { text: '暂无库存数据', class: 'normal' }
   if (item.soldOutRate != null && item.soldOutRate >= 100) {
     return { text: '全满房 (注意拦截机会)', class: 'full' }
   }

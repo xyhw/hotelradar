@@ -48,13 +48,13 @@
         <div class="popup-title">管理竞争圈酒店</div>
         <div class="popup-sub">{{ currentMonitor?.name || '' }}</div>
         <div class="popup-tip">
-          最多选择 {{ competitorLimit }} 家。{{ crossBrandEnabled ? '候选为' + CROSS_BRAND_LABEL_TEXT + '品牌。' : '当前套餐仅支持本集团候选。' }}{{ cooldownDays > 0 ? `整圈调整每店每 ${cooldownDays} 天可进行 1 次；从携程逐家添加不受此冷却限制。` : '' }}{{ currentNextAdjustAt ? `下次可调整：${formatTime(currentNextAdjustAt)}` : '' }}
+          最多选择 {{ competitorLimit }} 家。<template v-if="isCtrip">携程不自动推荐附近酒店，请从携程搜索并逐家添加竞对。</template><template v-else>{{ crossBrandEnabled ? '候选为' + CROSS_BRAND_LABEL_TEXT + '品牌。' : '当前套餐仅支持本集团候选。' }}</template>{{ cooldownDays > 0 ? `整圈调整每店每 ${cooldownDays} 天可进行 1 次；从携程逐家添加不受此冷却限制。` : '' }}{{ currentNextAdjustAt ? `下次可调整：${formatTime(currentNextAdjustAt)}` : '' }}
         </div>
         <div class="popup-toolbar">
           <span class="popup-source">{{ candidateSourceText }}</span>
           <div class="toolbar-actions">
             <van-button v-if="desktop && isCtrip" size="small" type="warning" plain @click="openCtripCompetitorAdd">从携程添加竞对</van-button>
-            <van-button size="small" plain type="primary" :loading="candidateLoading" @click="refreshCandidates">刷新候选</van-button>
+            <van-button v-if="!isCtrip" size="small" plain type="primary" :loading="candidateLoading" @click="refreshCandidates">刷新候选</van-button>
           </div>
         </div>
         <div class="candidate-summary">

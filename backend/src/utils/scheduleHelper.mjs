@@ -1,5 +1,4 @@
 // src/utils/scheduleHelper.mjs - 调度辅助工具
-import dayjs from 'dayjs';
 import SystemConfig from '../models/SystemConfig.mjs';
 import { getPlanDefinition } from '../services/entitlements.mjs';
 import { isInScrapePause } from './scrapeWindows.mjs';
@@ -28,9 +27,32 @@ async function getCfg(key) {
 // 暂停窗口检查。
 // - 传入 entitlements（套餐权益）时：窗口取自该用户套餐定义（单一源，支持按档差异化）。
 // - 未传入时：回退全局 SystemConfig（兼容旧调用点/脚本）。
+export const SCRAPE_BUSINESS_TIME_ZONE = 'Asia/Shanghai';
+
+export function getScrapeBusinessHour(now = new Date()) {
+  const hour = new Intl.DateTimeFormat('en-US', {
+    timeZone: SCRAPE_BUSINESS_TIME_ZONE,
+    hour: 'numeric',
+    hourCycle: 'h23',
+  }).format(now);
+  return Number(hour);
+}
+
+// 酒店业务日期与日配额边界同样固定为北京时间，避免 UTC 容器在凌晨使用前一天。
+export function getScrapeBusinessDate(now = new Date()) {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: SCRAPE_BUSINESS_TIME_ZONE, year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(now);
+}
+
+export function getScrapeBusinessDayBounds(now = new Date()) {
+  const start = new Date(`${getScrapeBusinessDate(now)}T00:00:00+08:00`);
+  return { start, end: new Date(start.getTime() + 86400000 - 1) };
+}
+
 export async function checkScrapeWindowAsync(entitlements = null, nowHour = undefined) {
-  // nowHour 可显式注入，便于测试不受真实墙上时间影响；缺省取本机当前小时。
-  const hour = Number.isInteger(nowHour) ? nowHour : dayjs().hour();
+  // nowHour 可显式注入，便于测试；生产固定按酒店业务时区计算，不依赖容器 TZ。
+  const hour = Number.isInteger(nowHour) ? nowHour : getScrapeBusinessHour();
   if (entitlements) {
     const windows = [
       { start: Number(entitlements.scrapeWindowStart), end: Number(entitlements.scrapeWindowEnd) },
@@ -54,7 +76,7 @@ export async function checkScrapeWindowAsync(entitlements = null, nowHour = unde
 
 // 同步版本（兜底用默认值，scheduler 首次加载时用）
 export function checkScrapeWindow(nowHour = undefined) {
-  const hour = Number.isInteger(nowHour) ? nowHour : dayjs().hour();
+  const hour = Number.isInteger(nowHour) ? nowHour : getScrapeBusinessHour();
   return !isInScrapePause(hour, [
     { start: DEFAULTS.scrape_window_start, end: DEFAULTS.scrape_window_end },
     { start: DEFAULTS.scrape_window2_start, end: DEFAULTS.scrape_window2_end },

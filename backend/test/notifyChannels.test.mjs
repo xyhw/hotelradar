@@ -286,6 +286,8 @@ describe('B3 判定统一：POST /monitor/refresh 删 requirePlan，free 5 次/�
     const r = await api('POST', '/monitor/refresh', { token: tokenFor(u), body: { hotelId: 'H302' } });
     assert.equal(r.status, 200);
     assert.equal(r.body.ok, true);
+    assert.equal(r.body.message, '立即采集任务已入队（1 家），结果通常在1-3分钟内更新');
+    assert.equal(r.body.jobIds.length, 1);
     assert.equal(r.body.quota.limit, 5);
     assert.equal(r.body.quota.used, 1);
     assert.equal(r.body.quota.remaining, 4);

@@ -10,12 +10,19 @@
           <van-radio name="ctrip">携程</van-radio>
         </van-radio-group>
       </div>
-      <van-field v-model="city" placeholder="城市" />
-      <van-field v-model="q" :placeholder="keywordPlaceholder" />
-      <van-button type="primary" block :loading="loading" @click="doSearch">搜索</van-button>
+      <template v-if="providerId !== 'ctrip'">
+        <van-field v-model="city" placeholder="城市" />
+        <van-field v-model="q" :placeholder="keywordPlaceholder" />
+        <van-button type="primary" block :loading="loading" @click="doSearch">搜索</van-button>
+      </template>
+      <template v-else>
+        <p class="result-hint">携程请在 Windows 本地浏览器内搜索并打开酒店详情页，再点「加入我的酒店」。竞对酒店请到「竞争圈 → 管理竞对 → 从携程添加竞对」，不会占用我的酒店名额，也不会自动推荐附近酒店。</p>
+        <van-button type="primary" block to="/ctrip-local">前往本地携程添加酒店</van-button>
+        <van-button block plain style="margin-top: 10px" to="/circle/manage">管理竞争圈酒店</van-button>
+      </template>
     </div>
 
-    <div class="card search-result-card">
+    <div v-if="providerId !== 'ctrip'" class="card search-result-card">
       <div v-if="!loading && results.length" class="result-summary">{{ resultSummary }}</div>
       <div v-if="!loading && resultHint" class="result-hint">{{ resultHint }}</div>
       <van-empty v-if="!loading && results.length===0" :description="emptyDescription" />

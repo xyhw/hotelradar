@@ -2,7 +2,7 @@
 import ScrapeRecord from '../models/ScrapeRecord.mjs';
 import ScrapeJob from '../models/ScrapeJob.mjs';
 import MonitorList from '../models/MonitorList.mjs';
-import { checkScrapeWindowAsync } from '../utils/scheduleHelper.mjs';
+import { checkScrapeWindowAsync, getScrapeBusinessDate } from '../utils/scheduleHelper.mjs';
 import { checkAlerts, checkCompareAlerts } from './alertService.mjs';
 import { cacheDel } from '../config/redis.mjs';
 import { searchNearbyCrossBrand } from './geoHotelSearch.mjs';
@@ -1555,19 +1555,24 @@ async function persistSuccessfulScrape({ user, hotel, job, data, fetchRetryUsed,
  */
 export async function triggerScrape(user, hotels, options = {}) {
   const { manual = false } = options;
-  if (!(await checkScrapeWindowAsync())) {
+  // 定时任务遵守停采窗口；用户明确点击“立即采集”时不得被定时窗口拦截。
+  const isWindowOpen = options.isWindowOpen || checkScrapeWindowAsync;
+  if (!manual && !(await isWindowOpen())) {
     console.log('[scrape] 当前在暂停窗口（按 SystemConfig 配置），跳过');
     return [];
   }
-  if (SCRAPE_QUEUE_DISABLED) return [];
-  const { enqueueScrapeJob } = await import('./scrapeQueue.mjs');
-  const today = dayjs().format('YYYY-MM-DD');
+  if (SCRAPE_QUEUE_DISABLED) {
+    if (manual) throw Object.assign(new Error('采集队列当前已禁用，任务未入队'), { status: 503 });
+    return [];
+  }
+  const enqueue = options.enqueueScrapeJob || (await import('./scrapeQueue.mjs')).enqueueScrapeJob;
+  const today = getScrapeBusinessDate();
   const checkOut = dayjs(today).add(1, 'day').format('YYYY-MM-DD');
 
   const jobIds = [];
   for (const hotel of hotels) {
     const hotelCtx = normalizeProviderContext(hotel);
-    const job = await enqueueScrapeJob({
+    const job = await enqueue({
       userId: user._id,
       hotelId: hotel.hotelId,
       hotelName: hotel.name || hotel.hotelName || '',
@@ -1591,7 +1596,7 @@ export async function triggerSharedScrape(subscribers, sharedHotel, options = {}
   if (!Array.isArray(subscribers) || !subscribers.length) return { jobIds: [], subscriberKeys: [] };
 
   const { enqueueScrapeJob } = await import('./scrapeQueue.mjs');
-  const today = dayjs().format('YYYY-MM-DD');
+  const today = getScrapeBusinessDate();
   const checkOut = dayjs(today).add(1, 'day').format('YYYY-MM-DD');
   const seedHotel = sharedHotel || subscribers[0].hotel;
   const hotelCtx = normalizeProviderContext(seedHotel);

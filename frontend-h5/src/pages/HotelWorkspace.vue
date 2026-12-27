@@ -168,7 +168,8 @@
                       </div>
                     </div>
                     <div class="daily-right">
-                      <template v-if="canSeeStock">
+                      <span v-if="isCtrip" class="ok-badge">{{ priceFluctuation(d.scrapes.map(s => s.minPrice)) }}</span>
+                      <template v-else-if="canSeeStock">
                         <span v-if="d.maxSoldOutRate > 0" class="risk-badge" :class="{ hot: d.maxSoldOutRate >= 80 }">
                           峰值售罄 {{ d.maxSoldOutRate }}%
                         </span>
@@ -185,7 +186,8 @@
                     <div v-for="(s, idx) in d.scrapes" :key="idx" class="scrape-record-row">
                       <span class="scrape-time">{{ s.time }}</span>
                       <span class="scrape-price">¥{{ s.minPrice ?? '-' }}</span>
-                      <span v-if="canSeeStock" class="scrape-stock" :class="{ hot: s.soldOutRate >= 80 }">
+                      <span v-if="isCtrip" class="scrape-stock">{{ priceChange(s.minPrice, d.scrapes[idx + 1]?.minPrice) }}</span>
+                      <span v-else-if="canSeeStock" class="scrape-stock" :class="{ hot: s.soldOutRate >= 80 }">
                         售罄率 {{ s.soldOutRate ?? 0 }}%
                       </span>
                       <!-- B4：免费版售罄率被裁剪，不显示假 0% → 升级占位 -->
@@ -230,6 +232,7 @@
               @click.stop="confirmRemoveHotel(hotel)"
             />
           </div>
+          <van-button block plain type="primary" style="margin-top: 12px" @click="showPicker = false; router.push('/search')">＋ 添加我的酒店</van-button>
         </div>
       </van-popup>
     </template>
@@ -252,6 +255,7 @@ import { currentHotelId as globalHotelId, setCurrentHotelId } from '../store/hot
 import HotelHeaderCard from '../components/HotelHeaderCard.vue'
 import HistoryTrend from '../components/HistoryTrend.vue'
 import CompetitorStrip from '../components/CompetitorStrip.vue'
+import { priceFluctuation, priceChange } from '../utils/priceFluctuation.mjs'
 
 const route = useRoute()
 const router = useRouter()
@@ -307,7 +311,7 @@ const dailyRecords = computed<DailyRecord[]>(() => {
   const result: DailyRecord[] = []
   for (const [date, list] of group.entries()) {
     // 列表按时间降序（最新采集在前）
-    const scrapes: DailyScrapeItem[] = list.map((item) => {
+    const scrapes: DailyScrapeItem[] = [...list].sort((a, b) => new Date(b.scrapedAt).getTime() - new Date(a.scrapedAt).getTime()).map((item) => {
       let time = '--:--'
       if (item.scrapedAt) {
         try {
@@ -414,6 +418,7 @@ const currentNearby = computed(() => {
   })) : []
 })
 
+const isCtrip = computed(() => String(currentHotel.value?.providerId || currentHotel.value?.provider || '').toLowerCase() === 'ctrip' || currentHotelId.value.startsWith('ctrip:'))
 const canSeeStock = computed(() => currentDetail.value?.entitlement?.stockFieldVisible !== false)
 
 // 本店房型指标行（today 视图：价格 + 库存 + 趋势 sparkline）
