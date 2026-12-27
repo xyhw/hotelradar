@@ -1,0 +1,1 @@
+HotelRadar portable updater verification fixture. Not an executable.

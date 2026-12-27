@@ -46,6 +46,21 @@ describe('竞争圈无坐标空态（②-6）', () => {
   });
 });
 
+describe('携程竞争圈编辑器', () => {
+  it('popup 传送到 body，桌面版仅覆盖左侧导航以外区域', () => {
+    assert.match(competitors, /<van-popup[\s\S]*?teleport="body"[\s\S]*?position="bottom"/);
+    assert.ok(competitors.includes("width: desktop ? 'calc(100vw - 236px)' : '100vw'"));
+    assert.ok(competitors.includes("left: desktop ? '236px' : '0'"));
+    assert.match(competitors, /competitor-overlay-desktop[^\n]*left:\s*236px[^\n]*width:\s*calc\(100vw\s*-\s*236px\)/);
+  });
+
+  it('空候选判断等待请求结束，并把已保存竞对合并进候选列表', () => {
+    assert.ok(competitors.includes('isCtrip && baseCandidates.length===0 && candidateLoading'));
+    assert.ok(competitors.includes('const savedCompetitors = Array.isArray(data?.competitorHotels)'));
+    assert.ok(competitors.includes('competitorHotels: savedCompetitors'));
+  });
+});
+
 describe('竞争圈编辑器底部操作区（保存/关闭固定 footer，不与底部导航重叠）', () => {
   it('保存/关闭固定在弹窗 footer，不随内容滚到最底缘', () => {
     assert.ok(competitors.includes('popup-footer'), '须有固定 footer 容器（保存/关闭不进滚动流）');

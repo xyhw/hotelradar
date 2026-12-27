@@ -106,7 +106,7 @@ export function resolveMonitorNearbySourceRows(selected = null, monitorItem = nu
 router.get('/status', authenticate, async (req, res, next) => {
   try {
     const { status = 'all', includeTrend = '' } = req.query;
-    const query = { userId: req.user._id };
+    const query = { userId: req.user._id, role: { $ne: 'competitor' } };
     if (status === 'active') query.isActive = true;
     if (status === 'paused') query.isActive = false;
 
@@ -174,8 +174,8 @@ router.post('/refresh',
     try {
       const { hotelId } = req.body;
       const hotels = hotelId
-        ? await MonitorList.find({ userId: req.user._id, hotelId, isActive: true })
-        : await MonitorList.find({ userId: req.user._id, isActive: true });
+        ? await MonitorList.find({ userId: req.user._id, hotelId, isActive: true, role: { $ne: 'competitor' } })
+        : await MonitorList.find({ userId: req.user._id, isActive: true, role: { $ne: 'competitor' } });
 
       if (hotels.length === 0) return res.status(404).json({ error: '未找到监控酒店' });
 

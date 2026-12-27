@@ -1,10 +1,11 @@
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager};
 
 mod crypto;
 mod logging;
+mod portable_update;
 mod single_instance;
 
 // 桌面客户端固定的云端 API 地址（与前端 vite.config.ts 的 __HR_CLOUD_API__ 保持一致）。
@@ -35,12 +36,49 @@ struct CollectorState {
     ctrip_state: Mutex<Option<serde_json::Value>>,
     // 当前这一轮采集是否为“后台自动采集”（调度器驱动）：自动采集完成后静默收尾，
     // 最近一次已知登录态（true=已登录 / false=未登录 / None=未知）：用于“刚失效”时只提醒一次并落盘。
-    last_logged_in: Mutex<Option<bool>>,
+    last_logged_in: Mutex<Option<(String, bool)>>,
+    // (userId, collectRunId, consecutive need_login count)
+    login_probe: Mutex<Option<(String, String, u32)>>,
+    login_paused_until: Mutex<Option<i64>>,
+    ctrip_task: Mutex<Option<CtripTask>>,
+    page_login: Mutex<Option<bool>>,
     // 不弹主窗口、不打扰用户可见的携程窗口。
     auto_collect: Mutex<bool>,
     // ctrip-browser 窗口当前绑定的是哪个 userId 的 profile（None=还没有窗口/未知）。
     // 用于防止“切账号后复用上一个账号的携程窗口/profile”导致登录态串号。
     ctrip_window_user: Mutex<Option<String>>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CtripTask {
+    mode: String,
+    #[serde(default)]
+    main_hotel_id: String,
+    #[serde(default)]
+    main_hotel_name: String,
+    #[serde(default)]
+    return_route: String,
+}
+
+fn default_ctrip_task() -> CtripTask {
+    CtripTask {
+        mode: "collect".to_string(),
+        main_hotel_id: String::new(),
+        main_hotel_name: String::new(),
+        return_route: "/ctrip-local".to_string(),
+    }
+}
+
+fn normalize_ctrip_task(task: Option<CtripTask>) -> CtripTask {
+    let mut task = task.unwrap_or_else(default_ctrip_task);
+    if !matches!(
+        task.mode.as_str(),
+        "bind" | "add_own" | "add_competitor" | "collect"
+    ) {
+        task.mode = "collect".to_string();
+    }
+    task
 }
 
 // 本地轻量数据库（SQLite）路径
@@ -298,6 +336,124 @@ fn ctrip_profile_dir(app: &tauri::AppHandle, user_id: &str) -> Result<std::path:
     Ok(dir)
 }
 
+fn current_user_id(app: &tauri::AppHandle) -> Option<String> {
+    read_upload_settings(app)
+        .and_then(|settings| settings.user_id)
+        .and_then(|value| sanitize_user_id(&value))
+}
+
+fn set_ctrip_task(app: &tauri::AppHandle, task: CtripTask) {
+    if let Some(st) = app.try_state::<CollectorState>() {
+        if let Ok(mut current) = st.ctrip_task.lock() {
+            *current = Some(task.clone());
+        }
+    }
+    if let Some(window) = app.get_webview_window("ctrip-browser") {
+        if let Ok(json) = serde_json::to_string(&task) {
+            let _ = window.eval(&format!(
+                "window.__hrTask={json};window.dispatchEvent(new Event('hr-task-changed'));"
+            ));
+        }
+    }
+}
+
+fn report_ctrip_session_status(app: &tauri::AppHandle, status: &str) {
+    let Some(settings) = read_upload_settings(app) else {
+        return;
+    };
+    if settings.token.trim().is_empty() {
+        return;
+    }
+    let base = cloud_api_base();
+    let token = settings.token;
+    let status = status.to_string();
+    std::thread::spawn(move || {
+        let Ok(client) = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+        else {
+            return;
+        };
+        let body = serde_json::json!({
+            "status": status,
+            "checkedAt": now_millis(),
+        });
+        let _ = client
+            .post(format!("{base}/api/desktop/ctrip/session/status"))
+            .bearer_auth(token)
+            .json(&body)
+            .send();
+    });
+}
+
+fn webkit_micros_to_millis(value: i64) -> i64 {
+    if value <= 0 {
+        return 0;
+    }
+    (value / 1_000_000 - 11_644_473_600) * 1000
+}
+
+// Read a copy of the WebView2 cookie database so diagnostics never block the browser.
+fn ctrip_cookie_status(profile_dir: &std::path::Path) -> serde_json::Value {
+    let db = profile_dir
+        .join("EBWebView")
+        .join("Default")
+        .join("Network")
+        .join("Cookies");
+    if !db.is_file() {
+        return serde_json::json!({ "hasCticket": false, "reason": "no_cookie_db" });
+    }
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "hr-ctrip-cookies-{}-{}",
+        std::process::id(),
+        now_millis()
+    ));
+    if std::fs::create_dir_all(&tmp_dir).is_err() {
+        return serde_json::json!({ "hasCticket": false, "reason": "temp_dir_failed" });
+    }
+    let mut copied = false;
+    for suffix in ["", "-wal", "-shm"] {
+        let source = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+        if source.is_file() {
+            let target = tmp_dir.join(format!("Cookies{suffix}"));
+            copied |= std::fs::copy(&source, target).is_ok();
+        }
+    }
+    if !copied {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return serde_json::json!({ "hasCticket": false, "reason": "copy_failed" });
+    }
+    let tmp_db = tmp_dir.join("Cookies");
+    let result = (|| -> Result<serde_json::Value, rusqlite::Error> {
+        let conn = Connection::open(&tmp_db)?;
+        let cookie_expiry = |name: &str| -> Result<Option<i64>, rusqlite::Error> {
+            conn.query_row(
+                "select cast(expires_utc as integer) from cookies \
+                 where host_key like '%ctrip.com' and name = ?1 \
+                 order by expires_utc desc limit 1",
+                params![name],
+                |row| row.get(0),
+            )
+            .optional()
+        };
+        let cticket = cookie_expiry("cticket")?;
+        let login_uid = cookie_expiry("login_uid")?;
+        let now = now_millis();
+        let valid = |expiry: Option<i64>| {
+            expiry
+                .map(|value| value == 0 || webkit_micros_to_millis(value) > now)
+                .unwrap_or(false)
+        };
+        Ok(serde_json::json!({
+            "hasCticket": valid(cticket),
+            "hasLoginUid": valid(login_uid),
+            "cticketExpiresAt": cticket.map(webkit_micros_to_millis).unwrap_or(0),
+        }))
+    })();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    result.unwrap_or_else(|_| serde_json::json!({ "hasCticket": false, "reason": "query_failed" }))
+}
+
 // 销毁携程窗口并清空其 userId 绑定（切账号 / profile 变更时用）。
 fn destroy_ctrip_window(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("ctrip-browser") {
@@ -306,6 +462,24 @@ fn destroy_ctrip_window(app: &tauri::AppHandle) {
     if let Some(st) = app.try_state::<CollectorState>() {
         if let Ok(mut u) = st.ctrip_window_user.lock() {
             *u = None;
+        }
+        if let Ok(mut state) = st.ctrip_state.lock() {
+            *state = None;
+        }
+        if let Ok(mut previous) = st.last_logged_in.lock() {
+            *previous = None;
+        }
+        if let Ok(mut probe) = st.login_probe.lock() {
+            *probe = None;
+        }
+        if let Ok(mut paused) = st.login_paused_until.lock() {
+            *paused = None;
+        }
+        if let Ok(mut task) = st.ctrip_task.lock() {
+            *task = None;
+        }
+        if let Ok(mut page_login) = st.page_login.lock() {
+            *page_login = None;
         }
     }
 }
@@ -431,14 +605,39 @@ struct CollectionPayload {
 }
 
 #[tauri::command]
-async fn open_ctrip_browser(app: tauri::AppHandle) -> Result<(), String> {
+async fn open_ctrip_browser(app: tauri::AppHandle, task: Option<CtripTask>) -> Result<(), String> {
+    set_ctrip_task(&app, normalize_ctrip_task(task));
     // 先取当前账号；若已有窗口但属于别的账号/绑定未知，则销毁，强制用当前账号 profile 重建。
-    let cur_uid = read_upload_settings(&app)
-        .and_then(|s| s.user_id)
-        .and_then(|u| sanitize_user_id(&u));
-    if let Some(uid) = cur_uid.as_deref() {
-        // 若窗口不存在则无需处理；存在则校验归属（不符会销毁）
-        let _ = ensure_ctrip_window_owner(&app, uid);
+    let cur_uid = current_user_id(&app);
+    let destroyed = match cur_uid.as_deref() {
+        Some(uid) => ensure_ctrip_window_owner(&app, uid),
+        None => false,
+    };
+    if destroyed {
+        let app2 = app.clone();
+        let gone = tauri::async_runtime::spawn_blocking(move || {
+            let start = std::time::Instant::now();
+            while app2.get_webview_window("ctrip-browser").is_some() {
+                if start.elapsed() > Duration::from_secs(3) {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            true
+        })
+        .await
+        .unwrap_or(false);
+        if !gone {
+            return Err("携程窗口正在切换账号，请稍后重试".to_string());
+        }
+    }
+    if cur_uid.is_none() {
+        return Err("请先登录 HotelRadar 后再打开携程浏览器".to_string());
+    }
+    if let Some(st) = app.try_state::<CollectorState>() {
+        if let Ok(mut paused) = st.login_paused_until.lock() {
+            *paused = None;
+        }
     }
     if let Some(window) = app.get_webview_window("ctrip-browser") {
         let _ = window.show();
@@ -469,6 +668,7 @@ async fn open_ctrip_detail(
     app: tauri::AppHandle,
     caller: tauri::WebviewWindow,
     url: String,
+    task: Option<CtripTask>,
 ) -> Result<(), String> {
     if caller.label() != "main" {
         return Err("此操作仅允许在 HotelRadar 主窗口执行".to_string());
@@ -483,6 +683,7 @@ async fn open_ctrip_detail(
                 .to_string(),
         );
     }
+    set_ctrip_task(&app, normalize_ctrip_task(task));
     let app2 = app.clone();
     tauri::async_runtime::spawn_blocking(move || ensure_ctrip_window_on(&app2, &url).map(|_| ()))
         .await
@@ -500,7 +701,7 @@ fn regex_is_hotel_path(path: &str) -> bool {
         return false;
     };
     let id = rest.strip_suffix(".html").unwrap_or(rest);
-    !id.is_empty() && id.chars().all(|c| c.is_ascii_digit())
+    (!id.is_empty() && id.chars().all(|c| c.is_ascii_digit())) || ctrip_seo_hotel_id(path).is_some()
 }
 
 // 注意：设置 additional_browser_args 会“覆盖” wry 默认参数（wry 默认仅
@@ -711,6 +912,7 @@ async fn collect_ctrip_current_hotel(
     // 后端仅接受 {roomType, area, bedType, window, floor, maxRoom:null, rates:[{name:'页面当前价', price>0, quota:null}]}；
     // 这里按此规范精简本地归一化房型；无有效价格时不发 rooms，改由后端从 roomList 解析（登录态下价格可得）。
     let upload_rooms = build_upload_rooms(&payload.rooms);
+    let upload_detail_url = format!("https://hotels.ctrip.com/hotels/{}.html", payload.hotel_id);
     let body = serde_json::json!({
         "idempotencyKey": format!("{}-{}", payload.hotel_id, nonce),
         "clientInstanceId": "windows-local",
@@ -718,7 +920,7 @@ async fn collect_ctrip_current_hotel(
         "parserVersion": "ctrip-room-list-v1",
         "hotelId": payload.hotel_id,
         "hotelName": payload.hotel_name,
-        "detailUrl": payload.detail_url,
+        "detailUrl": upload_detail_url,
         "checkIn": payload.check_in,
         "checkOut": payload.check_out,
         "scrapedAt": payload.scraped_at,
@@ -876,11 +1078,127 @@ async fn add_ctrip_hotel_to_monitor(
             .and_then(|v| v.as_str())
             .unwrap_or("加入失败")
             .to_string();
-        logging::warn(&format!("一键加入我的酒店失败 hotelId={hid}: HTTP{} {msg}", status.as_u16()));
+        logging::warn(&format!(
+            "一键加入我的酒店失败 hotelId={hid}: HTTP{} {msg}",
+            status.as_u16()
+        ));
         return Err(msg);
     }
     logging::info(&format!("一键加入我的酒店成功 hotelId={hid}"));
-    Ok(serde_json::json!({ "ok": true, "item": value.get("item").cloned().unwrap_or(serde_json::Value::Null) }))
+    Ok(
+        serde_json::json!({ "ok": true, "item": value.get("item").cloned().unwrap_or(serde_json::Value::Null) }),
+    )
+}
+
+#[tauri::command]
+async fn add_ctrip_hotel_to_competitor(
+    app: tauri::AppHandle,
+    caller: tauri::WebviewWindow,
+    hotel_id: String,
+    hotel_name: String,
+    detail_url: String,
+    main_hotel_id: String,
+    city: Option<String>,
+    address: Option<String>,
+    lat: Option<f64>,
+    lng: Option<f64>,
+) -> Result<serde_json::Value, String> {
+    if caller.label() != "ctrip-browser" {
+        return Err("请在携程浏览器中操作".to_string());
+    }
+    let hid = hotel_id.trim();
+    let main_id = main_hotel_id.trim();
+    if hid.is_empty() || !hid.chars().all(|c| c.is_ascii_digit()) {
+        return Err("无法识别当前酒店 ID".to_string());
+    }
+    if main_id.is_empty() || main_id.contains('/') {
+        return Err("缺少竞争圈主酒店信息，请从竞争圈页重新打开".to_string());
+    }
+    let main_id = if main_id.starts_with("ctrip:") {
+        main_id.to_string()
+    } else {
+        format!("ctrip:{main_id}")
+    };
+    let settings =
+        read_upload_settings(&app).ok_or_else(|| "请先在本店登录 HotelRadar".to_string())?;
+    let base = settings.api_base.trim_end_matches('/').to_string();
+    let url = format!("{base}/api/hotels/monitor/{main_id}/competitors/from-ctrip");
+    if !is_allowed_api_base(&url) {
+        return Err("云端地址无效".to_string());
+    }
+    let name = if hotel_name.trim().is_empty() {
+        format!("携程酒店 {hid}")
+    } else {
+        hotel_name.trim().to_string()
+    };
+    let body = serde_json::json!({
+        "providerId": "ctrip",
+        "providerHotelId": hid,
+        "name": name,
+        "detailUrl": detail_url,
+        "city": city.unwrap_or_default(),
+        "address": address.unwrap_or_default(),
+        "lat": lat,
+        "lng": lng,
+    });
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .post(&url)
+        .bearer_auth(&settings.token)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let value: serde_json::Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
+    if !status.is_success() {
+        let server_message = value
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("加入竞争圈失败")
+            .to_string();
+        let code = status.as_u16();
+        let msg = if code == 404 {
+            format!(
+                "云端未找到携程竞对添加接口或主酒店（HTTP 404）：{server_message}。请确认云端后端已部署新版"
+            )
+        } else {
+            format!("{server_message}（HTTP {code}）")
+        };
+        logging::warn(&format!(
+            "加入竞争圈失败 main={main_id} hotelId={hid}: HTTP{code} {server_message}"
+        ));
+        return Err(msg);
+    }
+    logging::info(&format!(
+        "加入竞争圈成功 main={main_id} hotelId={hid} name={name}"
+    ));
+    Ok(serde_json::json!({
+        "ok": true,
+        "competitorHotels": value.get("competitorHotels").cloned().unwrap_or(serde_json::Value::Null),
+        "already": value.get("already").cloned().unwrap_or(serde_json::Value::Bool(false)),
+    }))
+}
+
+fn next_login_probe(
+    previous: Option<(String, String, u32)>,
+    user_id: &str,
+    run_id: &str,
+) -> (Option<(String, String, u32)>, bool) {
+    match previous {
+        Some((uid, last_run, streak)) if uid == user_id => {
+            if last_run == run_id {
+                (Some((uid, last_run, streak)), false)
+            } else {
+                let next = streak.saturating_add(1);
+                (Some((uid, run_id.to_string(), next)), next >= 2)
+            }
+        }
+        _ => (Some((user_id.to_string(), run_id.to_string(), 1)), false),
+    }
 }
 
 #[tauri::command]
@@ -893,82 +1211,344 @@ fn ctrip_report_state(
         return Ok(());
     }
     if let Some(render) = state.get("render").and_then(|value| value.as_object()) {
-        let flag = |key: &str| render.get(key).and_then(|value| value.as_bool()).unwrap_or(false);
-        let errors = render.get("scriptErrors").and_then(|value| value.as_u64()).unwrap_or(0);
+        let flag = |key: &str| {
+            render
+                .get(key)
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false)
+        };
+        let errors = render
+            .get("scriptErrors")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0);
         logging::info(&format!(
             "[ctrip] render detail={} blank={} retry={} script_errors={errors} chunk_error={}",
-            state["onDetail"] == true, flag("blank"), flag("retry"), flag("chunkError")
+            state["onDetail"] == true,
+            flag("blank"),
+            flag("retry"),
+            flag("chunkError")
         ));
     }
+    let Some(user_id) = current_user_id(&app) else {
+        return Ok(());
+    };
     if let Some(st) = app.try_state::<CollectorState>() {
         if let Ok(mut s) = st.ctrip_state.lock() {
             *s = Some(state.clone());
         }
-        // 登录态管理：把“真登录 vs 未登录”落盘到本地 login-state.json，并在“由登录转为未登录”
-        // （携程服务端把 cticket 作废）时向主窗口发一次提醒，让用户明确去重新登录，而不是静默变未登录。
         let logged_in = state
             .get("loggedIn")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        // 只有页面明确给出可判定的登录态（loginKnown=true）时才更新状态机；
-        // 详情页/加载中读不到登录态时，绝不能把“未知”当成“未登录”，否则会误报失效。
         let login_known = state
             .get("loginKnown")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let on_detail_or_home = state
+        let on_ctrip = state
             .get("onCtrip")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let prev = st.last_logged_in.lock().ok().map(|v| *v).unwrap_or(None);
-        // 登录态提示只认“真实采集结果”：页面文本/SSR 的 isLogin 在详情页并不可靠（常缺失），
-        // 用它判失效会误报。改为“采集结论=need_login（登录墙）”时才提示重新登录，且同一段失效只提示一次。
         let collect_status = state
             .get("collectStatus")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        if on_detail_or_home && collect_status == "need_login" {
-            if prev != Some(false) {
-                if let Ok(mut p) = st.last_logged_in.lock() {
-                    *p = Some(false);
+        let run_id = state
+            .get("runId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if on_ctrip && login_known {
+            if let Ok(mut page_login) = st.page_login.lock() {
+                *page_login = Some(logged_in);
+            }
+            logging::info(&format!(
+                "[ctrip] page login state={logged_in} url={}",
+                state
+                    .get("url")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("")
+            ));
+        }
+        if collect_status != "idle" && collect_status != "collecting" {
+            logging::info(&format!(
+                "[ctrip] collect status={collect_status} run={run_id} login={logged_in}/{login_known} stats={} url={}",
+                state
+                    .get("priceStats")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
+                state
+                    .get("url")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("")
+            ));
+        }
+        let prev = st
+            .last_logged_in
+            .lock()
+            .ok()
+            .and_then(|v| v.clone())
+            .filter(|(uid, _)| uid == &user_id)
+            .map(|(_, logged)| logged);
+
+        if on_ctrip && collect_status == "need_login" {
+            if login_known && logged_in {
+                logging::warn(&format!(
+                    "[ctrip] need_login ignored: page reports logged-in user={user_id}"
+                ));
+                if let Ok(mut paused) = st.login_paused_until.lock() {
+                    *paused = None;
                 }
-                persist_ctrip_login_state(&app, false);
+            } else if !run_id.is_empty() {
+                let previous = st.login_probe.lock().ok().and_then(|v| v.clone());
+                let (next, confirmed) = next_login_probe(previous, &user_id, &run_id);
+                if let Ok(mut probe) = st.login_probe.lock() {
+                    *probe = next;
+                }
+                logging::warn(&format!(
+                    "[ctrip] need_login run={run_id} user={user_id} confirmed={confirmed}"
+                ));
+                if confirmed {
+                    if let Ok(mut p) = st.last_logged_in.lock() {
+                        *p = Some((user_id.clone(), false));
+                    }
+                    persist_ctrip_login_state(&app, &user_id, false, "collect_need_login");
+                    if let Ok(mut paused) = st.login_paused_until.lock() {
+                        *paused = Some(now_millis() + 10 * 60 * 1000);
+                    }
+                    let cookie = ctrip_profile_dir(&app, &user_id)
+                        .map(|dir| ctrip_cookie_status(&dir))
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    let has_cookie = cookie
+                        .get("hasCticket")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false);
+                    let cookie_reason = cookie
+                        .get("reason")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("");
+                    let message = if has_cookie {
+                        "携程价格被登录门禁隐藏，但本机登录凭据仍在；请打开携程确认登录状态后重试"
+                    } else if !cookie_reason.is_empty() && cookie_reason != "no_cookie_db" {
+                        "暂时无法读取本机携程登录凭据；请打开携程确认登录状态后重试"
+                    } else {
+                        "携程登录态已失效，请重新登录携程后再采集"
+                    };
+                    let _ = app.emit_to(
+                        "main",
+                        "hotelradar-ctrip-login-expired",
+                        serde_json::json!({ "message": message }),
+                    );
+                }
+            }
+        } else if on_ctrip && collect_status == "done_ok" {
+            if let Ok(mut p) = st.last_logged_in.lock() {
+                *p = Some((user_id.clone(), true));
+            }
+            if let Ok(mut probe) = st.login_probe.lock() {
+                *probe = None;
+            }
+            if let Ok(mut paused) = st.login_paused_until.lock() {
+                *paused = None;
+            }
+            persist_ctrip_login_state(&app, &user_id, true, "collect_done");
+            if prev != Some(true) {
                 let _ = app.emit_to(
                     "main",
-                    "hotelradar-ctrip-login-expired",
-                    serde_json::json!({ "message": "携程提示价格需登录，请登录后再采集" }),
+                    "hotelradar-ctrip-login-ok",
+                    serde_json::json!({ "message": "携程登录态有效" }),
                 );
-                logging::warn("[ctrip] 采集提示需要登录墙(need_login)，已提醒用户重新登录");
             }
-        } else if on_detail_or_home && collect_status == "done_ok" {
-            // 采集成功 → 说明登录态有效，复位为已登录
-            if let Ok(mut p) = st.last_logged_in.lock() {
-                *p = Some(true);
+        } else if collect_status != "collecting" && collect_status != "idle" {
+            if let Ok(mut probe) = st.login_probe.lock() {
+                *probe = None;
             }
-            persist_ctrip_login_state(&app, true);
         }
-        // 说明：登录态“真相”只由采集结果(done_ok/need_login)驱动；页面文本/SSR 的 isLogin 仅作参考，
-        // 不再用它写入状态或触发任何用户提示（避免“页面渲染假象”被当成登录态结论）。
-        let _ = (logged_in, login_known);
     }
     Ok(())
 }
 
 // 把携程登录态写入本机 login-state.json（按用户隔离；失败不影响主流程）
-fn persist_ctrip_login_state(app: &tauri::AppHandle, logged_in: bool) {
-    let Ok(dir) = app.path().app_local_data_dir() else { return };
-    let user_id = read_upload_settings(app)
-        .and_then(|s| s.user_id)
-        .and_then(|u| sanitize_user_id(&u))
-        .unwrap_or_else(|| "unknown".to_string());
+fn persist_ctrip_login_state(app: &tauri::AppHandle, user_id: &str, logged_in: bool, source: &str) {
+    let Ok(dir) = app.path().app_local_data_dir() else {
+        return;
+    };
     let path = dir.join(format!("login-state-{user_id}.json"));
+    let profile = ctrip_profile_dir(app, user_id)
+        .ok()
+        .map(|dir| dir.display().to_string());
     let body = serde_json::json!({
+        "userId": user_id,
         "loggedIn": logged_in,
+        "status": if logged_in { "logged_in" } else { "expired" },
+        "source": source,
         "checkedAt": now_millis(),
+        "profile": profile,
     });
     if let Ok(text) = serde_json::to_string_pretty(&body) {
         let _ = std::fs::write(path, text);
     }
+    report_ctrip_session_status(app, if logged_in { "active" } else { "expired" });
+}
+
+// 用户已在携程窗口确认登录，但尚未用真实采集验证：只记录为 bound_unverified。
+fn persist_ctrip_login_pending(app: &tauri::AppHandle, user_id: &str) {
+    if user_id.is_empty() {
+        return;
+    }
+    let Ok(dir) = app.path().app_local_data_dir() else {
+        return;
+    };
+    let path = dir.join(format!("login-state-{user_id}.json"));
+    let profile = ctrip_profile_dir(app, user_id)
+        .ok()
+        .map(|dir| dir.display().to_string());
+    let body = serde_json::json!({
+        "userId": user_id,
+        "loggedIn": false,
+        "status": "bound_unverified",
+        "source": "manual_bind_confirm",
+        "checkedAt": now_millis(),
+        "profile": profile,
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&body) {
+        let _ = std::fs::write(path, text);
+    }
+    report_ctrip_session_status(app, "bound_unverified");
+}
+
+// 登录态判定（纯函数，便于单测）：
+// - cookie 未知（携程窗口独占 Cookie 库读不到）时沿用最近验证结果，绝不降级
+// - 有 cticket 且 7 天内采集成功 → active
+// - 明确无 cticket → unbound
+// - 曾标记失效 → expired
+fn compute_login_status(
+    cookie_unknown: bool,
+    has_cticket: bool,
+    logged_in: bool,
+    fresh: bool,
+    state_status: &str,
+) -> &'static str {
+    if cookie_unknown {
+        return if logged_in && fresh {
+            "active"
+        } else if state_status == "expired" {
+            "expired"
+        } else {
+            "bound_unverified"
+        };
+    }
+    if logged_in && fresh && has_cticket {
+        return "active";
+    }
+    if state_status == "expired" {
+        return "expired";
+    }
+    if !has_cticket {
+        return if state_status == "bound_unverified" {
+            "bound_unverified"
+        } else {
+            "unbound"
+        };
+    }
+    "bound_unverified"
+}
+
+#[tauri::command]
+fn ctrip_login_status(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    let user_id = current_user_id(&app).ok_or_else(|| "请先登录 HotelRadar".to_string())?;
+    let dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|error| error.to_string())?;
+    let state = std::fs::read_to_string(dir.join(format!("login-state-{user_id}.json")))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let profile = ctrip_profile_dir(&app, &user_id)?;
+    let cookie = ctrip_cookie_status(&profile);
+    let has_cticket = cookie
+        .get("hasCticket")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+    let cookie_reason = cookie
+        .get("reason")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let cookie_unknown = !cookie_reason.is_empty() && cookie_reason != "no_cookie_db";
+    let logged_in = state
+        .get("loggedIn")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+    let checked_at = state
+        .get("checkedAt")
+        .and_then(|value| value.as_i64())
+        .unwrap_or(0);
+    let state_status = state
+        .get("status")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let fresh = checked_at > 0 && now_millis() - checked_at < 7 * 86400000;
+    // 携程窗口打开时 Cookie 库被 WebView2 独占，读取会失败；此时沿用最近一次
+    // 已验证的登录态，绝不因为“读不到”而降级成未绑定/失效。
+    let status = compute_login_status(cookie_unknown, has_cticket, logged_in, fresh, state_status);
+    if !cookie_unknown {
+        report_ctrip_session_status(&app, status);
+    }
+    logging::info(&format!(
+        "[ctrip] login-status user={user_id} status={status} state={state} cookie={cookie}"
+    ));
+    Ok(serde_json::json!({
+        "userId": user_id,
+        "status": status,
+        "state": state,
+        "cookie": cookie,
+    }))
+}
+
+#[tauri::command]
+fn finish_ctrip_task(
+    app: tauri::AppHandle,
+    caller: tauri::WebviewWindow,
+    message: String,
+) -> Result<(), String> {
+    if caller.label() != "ctrip-browser" {
+        return Err("请在携程浏览器中操作".to_string());
+    }
+    let task = app
+        .try_state::<CollectorState>()
+        .and_then(|state| state.ctrip_task.lock().ok().and_then(|value| value.clone()))
+        .unwrap_or_else(default_ctrip_task);
+    let text = if message.trim().is_empty() {
+        "携程任务已完成".to_string()
+    } else {
+        message
+    };
+    logging::info(&format!(
+        "[ctrip] task done mode={} main={} message={text}",
+        task.mode, task.main_hotel_id
+    ));
+    // bind 是用户在携程窗口完成登录后的明确确认。页面 SSR 在部分新版路由中不提供
+    // isLogin，因此不能要求页面必须能读到该字段；后续实际采集仍会校验真实价格门禁。
+    if task.mode == "bind" {
+        if let Some(user_id) = current_user_id(&app) {
+            persist_ctrip_login_pending(&app, &user_id);
+        }
+    }
+    let _ = app.emit_to(
+        "main",
+        "hotelradar-ctrip-task-done",
+        serde_json::json!({
+            "mode": task.mode,
+            "mainHotelId": task.main_hotel_id,
+            "mainHotelName": task.main_hotel_name,
+            "returnRoute": task.return_route,
+            "message": text,
+        }),
+    );
+    if let Some(window) = app.get_webview_window("ctrip-browser") {
+        let _ = window.close();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1390,10 +1970,31 @@ fn ctrip_detail_id(url: &tauri::Url) -> Option<String> {
             return Some(id.to_string());
         }
     }
+    if let Some(id) = ctrip_seo_hotel_id(path) {
+        return Some(id);
+    }
     if ctrip_detail_query_path(path) {
         return ctrip_query_hotel_id(url);
     }
     None
+}
+
+fn ctrip_seo_hotel_id(path: &str) -> Option<String> {
+    let lower = path.to_ascii_lowercase();
+    if !lower.starts_with("/hotels/") && !lower.starts_with("/hotel/") {
+        return None;
+    }
+    let marker = "hotel-detail-";
+    let start = lower.find(marker)? + marker.len();
+    let digits: String = path[start..]
+        .chars()
+        .take_while(|character| character.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        Some(digits)
+    }
 }
 
 // 采集落库只接受 hotels.ctrip.com 的酒店详情页，且 URL 中的酒店 ID 必须与采集载荷一致。
@@ -1481,8 +2082,16 @@ fn ensure_ctrip_window_on(
     let desired_path = target.path().to_string();
     let desired_id = ctrip_detail_id(&target);
     // 校验窗口归属：切换账号后若旧窗口属于别的账号，先销毁，确保用当前账号 profile 重建。
-    if let Some(uid) = read_upload_settings(app).and_then(|s| s.user_id).and_then(|u| sanitize_user_id(&u)) {
-        let _ = ensure_ctrip_window_owner(app, &uid);
+    if let Some(uid) = current_user_id(app) {
+        if ensure_ctrip_window_owner(app, &uid) {
+            let start = std::time::Instant::now();
+            while app.get_webview_window("ctrip-browser").is_some() {
+                if start.elapsed() > Duration::from_secs(3) {
+                    return Err("携程窗口正在切换账号，请稍后重试".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
     }
     let win = if let Some(win) = app.get_webview_window("ctrip-browser") {
         win
@@ -1540,6 +2149,18 @@ fn ctrip_window_in_use(app: &tauri::AppHandle) -> bool {
 }
 
 fn ctrip_schedule_tick(app: &tauri::AppHandle) {
+    if let Some(st) = app.try_state::<CollectorState>() {
+        let paused = st
+            .login_paused_until
+            .lock()
+            .ok()
+            .and_then(|value| *value)
+            .unwrap_or(0);
+        if now_millis() < paused {
+            logging::info("[sched] ctrip login paused; skipping claim");
+            return;
+        }
+    }
     // 核心防抢占：用户打开的携程窗口是“可见”的（在浏览/登录）。此时后台自动采集
     // 绝不去认领/导航该窗口，避免把用户踢到登录墙或打断操作。直接跳过本轮，
     // 等用户关闭携程窗口（变为非可见/销毁）后，下一轮再用隐藏窗口后台采集。
@@ -1584,7 +2205,12 @@ fn ctrip_schedule_tick(app: &tauri::AppHandle) {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let detail_url = format!("https://hotels.ctrip.com/hotels/{hotel_id}.html");
+    let hotel_name = job
+        .get("hotelName")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let detail_url = format!("https://hotels.ctrip.com/hotels/detail?hotelId={hotel_id}");
     if job_id.is_empty() || hotel_id.is_empty() {
         logging::warn("[sched] 认领任务字段缺失，跳过");
         return;
@@ -1592,6 +2218,15 @@ fn ctrip_schedule_tick(app: &tauri::AppHandle) {
     logging::info(&format!(
         "[sched] 认领 ctrip 任务 job={job_id} hotelId={hotel_id}"
     ));
+    set_ctrip_task(
+        app,
+        CtripTask {
+            mode: "collect".to_string(),
+            main_hotel_id: hotel_id.clone(),
+            main_hotel_name: hotel_name,
+            return_route: "/ctrip-local".to_string(),
+        },
+    );
 
     // 2) 自动采集始终使用“隐藏”携程窗口：绝不弹给用户、绝不抢占用户可见窗口。
     //（走到这里说明用户当前没有可见携程窗口在用）
@@ -1783,6 +2418,23 @@ fn open_ctrip_window_impl(
         "打开携程窗口, userId={user_id}, profile={}",
         profile_dir.display()
     ));
+    logging::info(&format!(
+        "[ctrip] profile cookie status: {}",
+        ctrip_cookie_status(&profile_dir)
+    ));
+    let task = app
+        .try_state::<CollectorState>()
+        .and_then(|state| state.ctrip_task.lock().ok().and_then(|value| value.clone()))
+        .unwrap_or_else(default_ctrip_task);
+    logging::info(&format!(
+        "[ctrip] task mode={} main={}",
+        task.mode, task.main_hotel_id
+    ));
+    let task_json = serde_json::to_string(&task).unwrap_or_else(|_| "null".to_string());
+    let init_script = format!(
+        "window.__hrTask={task_json};\n{}",
+        include_str!("../ctrip-collector.js")
+    );
 
     let _window =
         tauri::WebviewWindowBuilder::new(app, "ctrip-browser", tauri::WebviewUrl::External(url))
@@ -1791,7 +2443,7 @@ fn open_ctrip_window_impl(
             .data_directory(profile_dir)
             .visible(visible)
             .additional_browser_args(CTRIP_WEBVIEW_ARGS)
-            .initialization_script(include_str!("../ctrip-collector.js"))
+            .initialization_script(&init_script)
             .on_page_load(|window, payload| {
                 let page = match (payload.url().host_str(), payload.url().path()) {
                     (Some("hotels.ctrip.com"), "/") => "home",
@@ -1877,6 +2529,9 @@ fn open_ctrip_window_impl(
         if let Ok(mut u) = st.ctrip_window_user.lock() {
             *u = Some(user_id.clone());
         }
+        if let Ok(mut probe) = st.login_probe.lock() {
+            *probe = None;
+        }
     }
     if visible {
         let _ = _window.set_focus();
@@ -1897,6 +2552,10 @@ pub fn run() {
             ctrip_state: Mutex::new(None),
             auto_collect: Mutex::new(false),
             last_logged_in: Mutex::new(None),
+            login_probe: Mutex::new(None),
+            login_paused_until: Mutex::new(None),
+            ctrip_task: Mutex::new(None),
+            page_login: Mutex::new(None),
             ctrip_window_user: Mutex::new(None),
         })
         .setup(|app| {
@@ -1921,6 +2580,8 @@ pub fn run() {
             open_ctrip_browser,
             collect_ctrip_current_hotel,
             add_ctrip_hotel_to_monitor,
+            add_ctrip_hotel_to_competitor,
+            finish_ctrip_task,
             save_upload_settings,
             desktop_api_request,
             outbox_sync,
@@ -1934,7 +2595,10 @@ pub fn run() {
             finish_ctrip_collection,
             clear_upload_settings_token,
             ctrip_report_state,
-            open_ctrip_detail
+            ctrip_login_status,
+            open_ctrip_detail,
+            portable_update::check_portable_update,
+            portable_update::install_portable_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -1943,11 +2607,12 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        cloud_api_base, ctrip_detail_target, enqueue_outbox, init_local_db, is_allowed_api_base,
-        migrate_profile_dir, open_conn, ctrip_url_matches_hotel, read_outbox_payload,
-        sanitize_user_id,
+        cloud_api_base, compute_login_status, ctrip_cookie_status, ctrip_detail_target,
+        ctrip_url_matches_hotel, enqueue_outbox, init_local_db, is_allowed_api_base,
+        migrate_profile_dir, next_login_probe, open_conn, read_outbox_payload, sanitize_user_id,
+        webkit_micros_to_millis,
     };
-    use rusqlite::params;
+    use rusqlite::{Connection, params};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -1957,6 +2622,83 @@ mod tests {
         assert_eq!(super::attempt_status(&previous, 124), None);
         assert_eq!(super::attempt_status(&manual, 124), None);
         assert_eq!(super::attempt_status(&previous, 123), Some("need_login"));
+    }
+
+    #[test]
+    fn login_expiry_requires_two_distinct_collection_runs() {
+        let first = next_login_probe(None, "u1", "run-1");
+        assert_eq!(first.1, false);
+        let duplicate = next_login_probe(first.0.clone(), "u1", "run-1");
+        assert_eq!(duplicate.1, false);
+        let second = next_login_probe(duplicate.0.clone(), "u1", "run-2");
+        assert_eq!(second.1, true);
+        let other_user = next_login_probe(second.0.clone(), "u2", "run-3");
+        assert_eq!(other_user.1, false);
+    }
+
+    #[test]
+    fn login_status_never_downgrades_when_cookie_unreadable() {
+        // 携程窗口占用 Cookie 库：沿用已验证登录态，不降级
+        assert_eq!(
+            compute_login_status(true, false, true, true, "logged_in"),
+            "active"
+        );
+        assert_eq!(
+            compute_login_status(true, false, true, false, "logged_in"),
+            "bound_unverified"
+        );
+        assert_eq!(
+            compute_login_status(true, false, false, false, "expired"),
+            "expired"
+        );
+        // Cookie 可读时按真实结果判定
+        assert_eq!(
+            compute_login_status(false, false, true, true, "logged_in"),
+            "unbound"
+        );
+        assert_eq!(
+            compute_login_status(false, false, false, true, "bound_unverified"),
+            "bound_unverified"
+        );
+        assert_eq!(
+            compute_login_status(false, true, true, true, "logged_in"),
+            "active"
+        );
+        assert_eq!(
+            compute_login_status(false, true, true, false, "logged_in"),
+            "bound_unverified"
+        );
+        assert_eq!(
+            compute_login_status(false, true, false, false, "expired"),
+            "expired"
+        );
+    }
+
+    #[test]
+    fn webkit_cookie_expiry_converts_to_unix_millis() {
+        let millis = webkit_micros_to_millis(13_477_253_194_237_802);
+        assert_eq!(millis, 1_832_779_594_000);
+        assert_eq!(webkit_micros_to_millis(0), 0);
+    }
+
+    #[test]
+    fn ctrip_cookie_status_detects_persisted_cticket() {
+        let root = temp_root("cookie-status");
+        let network = root.join("EBWebView").join("Default").join("Network");
+        std::fs::create_dir_all(&network).unwrap();
+        let conn = Connection::open(network.join("Cookies")).unwrap();
+        conn.execute_batch("create table cookies (host_key text, name text, expires_utc integer);")
+            .unwrap();
+        conn.execute(
+            "insert into cookies values ('.ctrip.com', 'cticket', ?1)",
+            params![13_477_253_194_237_802i64],
+        )
+        .unwrap();
+        let status = ctrip_cookie_status(&root);
+        assert_eq!(status["hasCticket"], true);
+        assert_eq!(status["cticketExpiresAt"], 1_832_779_594_000i64);
+        drop(conn);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn temp_root(tag: &str) -> PathBuf {
@@ -2239,6 +2981,7 @@ mod tests {
             "https://hotels.ctrip.com/hotels/detail?hotelId=88524337&checkIn=2026-12-26&checkOut=2026-12-27&adult=2",
             "https://hotels.ctrip.com/hotels/detail/?hotelId=88524337",
             "https://hotels.ctrip.com/hotels/detail?hotelid=88524337",
+            "https://hotels.ctrip.com/hotels/Zhongmu-hotel-detail-48562599/Vienna-Hotel",
             "https://m.ctrip.com/hotel/88524337.html",
             "https://www.trip.com/hotels/detail?hotelId=123",
         ] {
@@ -2252,6 +2995,7 @@ mod tests {
             "https://hotels.ctrip.com/hotels/detail",
             "https://hotels.ctrip.com/hotels/detail?hotelId=abc",
             "https://hotels.ctrip.com/hotels/detail?hotelId=",
+            "https://hotels.ctrip.com/search/hotel-detail-48562599/Vienna-Hotel",
             "https://hotels.ctrip.com.evil.example/hotels/detail?hotelId=123",
             "https://example.com/hotels/detail?hotelId=123",
         ] {
@@ -2271,9 +3015,14 @@ mod tests {
         let other: tauri::Url = "https://hotels.ctrip.com/hotels/detail?hotelId=12345678"
             .parse()
             .unwrap();
+        let seo: tauri::Url =
+            "https://hotels.ctrip.com/hotels/Zhongmu-hotel-detail-48562599/Vienna-Hotel"
+                .parse()
+                .unwrap();
         assert_eq!(super::ctrip_detail_id(&old).as_deref(), Some("88524337"));
         assert_eq!(super::ctrip_detail_id(&new).as_deref(), Some("88524337"));
         assert_eq!(super::ctrip_detail_id(&other).as_deref(), Some("12345678"));
+        assert_eq!(super::ctrip_detail_id(&seo).as_deref(), Some("48562599"));
     }
 
     #[test]
@@ -2292,8 +3041,14 @@ mod tests {
         let list: tauri::Url = "https://hotels.ctrip.com/hotels/list?hotelId=88524337"
             .parse()
             .unwrap();
+        let seo: tauri::Url =
+            "https://hotels.ctrip.com/hotels/Zhongmu-hotel-detail-48562599/Vienna-Hotel"
+                .parse()
+                .unwrap();
         assert!(ctrip_url_matches_hotel(&old, "88524337"));
         assert!(ctrip_url_matches_hotel(&new, "88524337"));
+        assert!(ctrip_url_matches_hotel(&seo, "48562599"));
+        assert!(!ctrip_url_matches_hotel(&seo, "88524337"));
         assert!(!ctrip_url_matches_hotel(&new, "12345678"));
         assert!(!ctrip_url_matches_hotel(&other, "88524337"));
         assert!(!ctrip_url_matches_hotel(&mobile, "88524337"));

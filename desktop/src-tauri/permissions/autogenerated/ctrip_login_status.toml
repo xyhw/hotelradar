@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-ctrip-login-status"
+description = "Enables the ctrip_login_status command without any pre-configured scope."
+commands.allow = ["ctrip_login_status"]
+
+[[permission]]
+identifier = "deny-ctrip-login-status"
+description = "Denies the ctrip_login_status command without any pre-configured scope."
+commands.deny = ["ctrip_login_status"]

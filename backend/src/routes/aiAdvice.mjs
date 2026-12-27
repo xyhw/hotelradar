@@ -564,7 +564,7 @@ export function analyzeAdvice(detail, statusItem = {}) {
 }
 
 async function getStatusList(userId) {
-  const hotels = await MonitorList.find({ userId }).lean();
+  const hotels = await MonitorList.find({ userId, role: { $ne: 'competitor' } }).lean();
   const today = dayjs().format('YYYY-MM-DD');
   const hotelIds = hotels.map(h => h.hotelId);
   const latestRecords = hotelIds.length

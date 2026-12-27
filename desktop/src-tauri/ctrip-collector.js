@@ -3,11 +3,23 @@
   const WAIT_MS = Number(window.__hrRoomWaitMs) || 25000;
   let latest = null;
   let latestAt = 0;
-  let observedHotelUrl = '';
+  let observedHotelId = '';
   let collecting = false;
   let attempt = null;
+  let collectRunId = '';
+  let lastPriceStats = { hidden: 0, visible: 0 };
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function currentTask() {
+    const task = window.__hrTask;
+    return task && typeof task === 'object' ? task : { mode: 'collect' };
+  }
+
+  function taskMode() {
+    const mode = String(currentTask().mode || 'collect');
+    return ['bind', 'add_own', 'add_competitor', 'collect'].includes(mode) ? mode : 'collect';
+  }
 
   function capture(value) {
     try {
@@ -105,13 +117,20 @@
 
   function isDetailPath(pathname = location.pathname) {
     const path = String(pathname || '');
-    if (/\/hotels?\/(\d+)/.test(path)) return true;
+    if (hotelIdFromPath(path)) return true;
     return isQueryDetailPath(path) && Boolean(queryHotelId());
   }
 
+  function hotelIdFromPath(pathname = location.pathname) {
+    const path = String(pathname || '');
+    const numericMatch = path.match(/\/hotels?\/(\d+)(?:\.html|(?:\/|$))/i);
+    if (numericMatch) return numericMatch[1];
+    const seoMatch = path.match(/\/hotels?\/[^/]*hotel-detail-(\d+)(?:\/|$)/i);
+    return seoMatch?.[1] || '';
+  }
+
   function readHotel() {
-    const match = location.pathname.match(/\/hotels?\/(\d+)\.html/) || location.pathname.match(/\/hotels?\/(\d+)/);
-    const id = match?.[1] || (isQueryDetailPath() ? queryHotelId() : '');
+    const id = hotelIdFromPath() || (isQueryDetailPath() ? queryHotelId() : '');
     if (!id) return null;
     const capturedName = latest?.hotelBasicInfo?.name || latest?.data?.hotelBasicInfo?.name;
     const titleName = (document.title || '').replace(/预订.*$/, '').trim();
@@ -187,6 +206,46 @@
     return Boolean(latest && Date.now() - latestAt < 120000);
   }
 
+  function readPageLoginState() {
+    try {
+      const isLogin = window.__NEXT_DATA__?.props?.pageProps?.isLogin;
+      if (typeof isLogin === 'boolean') return isLogin;
+      const bodyText = String(document.body?.innerText || '').slice(0, 1600);
+      if (/尊敬的会员|我的携程|退出登录/.test(bodyText)) return true;
+      const header = document.querySelector('header') || document.querySelector('[class*="header"]');
+      const controls = [...(header || document.body || {}).querySelectorAll?.('a,button') || []];
+      const loginControl = controls.some((node) => {
+        const text = String(node.textContent || '').trim();
+        const href = String(node.getAttribute?.('href') || '');
+        return /^(登录|注册|登录\/注册)$/.test(text) || /passport\.ctrip\.com\/user\/login/i.test(href);
+      });
+      return loginControl ? false : null;
+    } catch { return null; }
+  }
+
+  function summarizeSales(root) {
+    const d = root && root.data ? root.data : root;
+    const raw = d && d.saleRoomMap;
+    const sales = raw && (Array.isArray(raw) ? raw : Object.values(raw));
+    const stats = { hidden: 0, visible: 0 };
+    for (const sale of sales || []) {
+      const info = (sale && sale.bookingStatusInfo) || {};
+      if (info.isHidePrice === true || /登录/.test(String(info.buttonText || ''))) stats.hidden += 1;
+      else if (Number((sale && sale.priceInfo && sale.priceInfo.price) || 0) > 0) stats.visible += 1;
+    }
+    stats.requiresLogin = stats.hidden > 0 && stats.visible === 0;
+    return stats;
+  }
+
+  async function waitForNewerRoomList(sinceAt, timeoutMs) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (latestAt > sinceAt) return true;
+      await sleep(250);
+    }
+    return false;
+  }
+
   function ensurePanel() {
     if (!document.body || document.getElementById('hr-collector-panel')) return;
     const panel = document.createElement('aside');
@@ -215,6 +274,10 @@
       row.appendChild(span);
       flow.appendChild(row);
     });
+    const loginBadge = document.createElement('div');
+    loginBadge.id = 'hr-ctrip-login-status';
+    loginBadge.textContent = '携程登录状态：正在检测…';
+    loginBadge.style.cssText = 'margin:0 0 8px;padding:6px 9px;border-radius:7px;background:#f8fafc;color:#64748b;font-size:12px';
     const status = document.createElement('div');
     status.id = 'hr-collector-status';
     status.textContent = '打开酒店详情页后点击下方按钮采集';
@@ -228,7 +291,7 @@
     track.appendChild(bar);
     const button = document.createElement('button');
     button.id = 'hr-collector-button';
-    const IDLE_TEXT = '采集当前酒店';
+    let IDLE_TEXT = '采集当前酒店';
     button.textContent = IDLE_TEXT;
     button.style.cssText = 'width:100%;padding:13px;margin-top:12px;border:0;border-radius:9px;background:#0f5ead;color:#fff;font-size:16px;font-weight:700;cursor:pointer;transition:background .2s ease';
     button.style.opacity = '1';
@@ -274,6 +337,97 @@
       idleTimer = st(() => { if (button.dataset.busy !== '1') setIdle(); }, ok ? 5000 : 9000);
     };
 
+    const taskCopy = () => {
+      const task = currentTask();
+      const mode = taskMode();
+      const main = task.mainHotelName ? ` · ${task.mainHotelName}` : '';
+      if (mode === 'bind') {
+        return {
+          button: '已完成登录，返回',
+          status: '请在右上角登录携程账号，登录成功后点下方按钮返回',
+          steps: ['① 在右上角登录携程账号', '② 登录成功后点「已完成登录，返回」', '③ 回到 HotelRadar 继续操作'],
+          banner: '携程账号绑定：登录后返回',
+        };
+      }
+      if (mode === 'add_own') {
+        return {
+          button: '加入我的酒店',
+          status: '请打开你的酒店详情页，核对酒店名和地址后加入',
+          steps: ['① 搜索并打开你的酒店详情页', '② 核对酒店名、地址', '③ 点「加入我的酒店」'],
+          banner: '添加我的酒店：搜索并打开目标酒店',
+        };
+      }
+      if (mode === 'add_competitor') {
+        return {
+          button: '加入竞争圈',
+          status: `请手动输入竞对酒店名称并打开详情页${main}`,
+          steps: ['① 在携程搜索框手动输入竞对酒店名称', '② 打开目标酒店详情页', '③ 点「加入竞争圈」'],
+          banner: `添加竞争圈酒店${main}：请手动搜索酒店名称`,
+        };
+      }
+      return {
+        button: '采集当前酒店',
+        status: '打开酒店详情页后点击下方按钮采集',
+        steps: ['① 登录携程账号（未登录时）', '② 搜索并打开目标酒店详情页', '③ 点「采集当前酒店」'],
+        banner: '采集当前酒店：打开详情页后采集',
+      };
+    };
+
+    const renderTaskBanner = () => {
+      const copy = taskCopy();
+      let banner = document.getElementById('hr-task-banner');
+      if (!banner) {
+        banner = document.createElement('div');
+        banner.id = 'hr-task-banner';
+        banner.style.cssText = 'position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:2147483647;max-width:min(720px,92vw);padding:8px 16px;border-radius:999px;background:#0f5ead;color:#fff;font:13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;box-shadow:0 6px 18px #0f5ead55;text-align:center;pointer-events:none';
+        (document.body || document.documentElement).appendChild(banner);
+      }
+      banner.textContent = copy.banner;
+      banner.style.background = taskMode() === 'add_competitor' ? '#b45309' : '#0f5ead';
+    };
+
+    const renderLoginBadge = () => {
+      const badge = document.getElementById('hr-ctrip-login-status');
+      if (!badge) return;
+      const state = readPageLoginState();
+      if (state === true) {
+        badge.textContent = '携程登录状态：已登录';
+        badge.style.background = '#ecfdf5';
+        badge.style.color = '#047857';
+      } else if (state === false) {
+        badge.textContent = '携程登录状态：未登录';
+        badge.style.background = '#fff7ed';
+        badge.style.color = '#c2410c';
+      } else {
+        badge.textContent = '携程登录状态：页面未提供明确状态；完成登录后可继续操作';
+        badge.style.background = '#f8fafc';
+        badge.style.color = '#64748b';
+      }
+    };
+
+    const applyTaskUi = () => {
+      const copy = taskCopy();
+      IDLE_TEXT = copy.button;
+      if (button.dataset.busy !== '1') {
+        button.textContent = IDLE_TEXT;
+        status.textContent = copy.status;
+        button.onclick = runTaskAction;
+      }
+      flow.innerHTML = '';
+      copy.steps.forEach((text) => {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;align-items:center;gap:7px;font-size:12px;color:#334155;line-height:1.4';
+        const dot = document.createElement('span');
+        dot.style.cssText = 'flex:0 0 auto;width:6px;height:6px;border-radius:50%;background:#1989fa';
+        const span = document.createElement('span');
+        span.textContent = text;
+        row.appendChild(dot);
+        row.appendChild(span);
+        flow.appendChild(row);
+      });
+      renderTaskBanner();
+    };
+
     // 成功后的“展示 + 倒计时 → 返回主界面并关闭携程窗口”
     let finishCalled = false;
     const doFinish = (msg) => {
@@ -316,6 +470,7 @@
       const currentHotel = readHotel();
       if (!currentHotel) { status.textContent = '请先打开携程酒店详情页'; return; }
       setBusy();
+      collectRunId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       try { window.__hrCollectStatus = 'collecting'; } catch {}
       button.textContent = '正在读取房价…';
       const watchdog = st(() => {
@@ -326,10 +481,8 @@
         }
       }, 90000);
       try {
-        if (observedHotelUrl !== currentHotel.url) {
-          if (observedHotelUrl) latest = null;
-          observedHotelUrl = currentHotel.url;
-        }
+        if (observedHotelId && observedHotelId !== currentHotel.id) latest = null;
+        observedHotelId = currentHotel.id;
         setProgress(8, '正在定位房型数据…');
         const ready = await ensureRoomList(WAIT_MS, (elapsed) => {
           const sec = Math.max(1, Math.round(elapsed / 1000));
@@ -345,15 +498,32 @@
         }
         setProgress(75, '已读取房态，正在解析房型…');
         button.textContent = '正在解析房型…';
-        const normalizedRooms = normalizeRooms(latest);
-        const hasPositivePrice = (normalizedRooms || []).some((r) => (r.rates || []).some((rt) => Number(rt.price) > 0));
+        let normalizedRooms = normalizeRooms(latest);
+        let hasPositivePrice = (normalizedRooms || []).some((r) => (r.rates || []).some((rt) => Number(rt.price) > 0));
+        let stats = summarizeSales(latest);
+        if (!hasPositivePrice && stats.hidden > 0) {
+          const before = latestAt;
+          if (await waitForNewerRoomList(before, Number(window.__hrPriceWaitMs) || 3000)) {
+            normalizedRooms = normalizeRooms(latest);
+            hasPositivePrice = (normalizedRooms || []).some((r) => (r.rates || []).some((rt) => Number(rt.price) > 0));
+            stats = summarizeSales(latest);
+          }
+        }
+        lastPriceStats = stats;
         if (!normalizedRooms.length || !hasPositivePrice) {
           track.style.display = 'none';
-          const sales = latest?.data?.saleRoomMap || latest?.saleRoomMap || {};
-          const requiresLogin = Object.values(sales).some(room => /登录/.test(room?.bookingStatusInfo?.buttonText || ''));
-          status.textContent = requiresLogin ? '价格需登录，请登录后点采集' : '未读取到可用房价，请确认入住日期和房型是否可订后重试';
-          setResult(false, requiresLogin ? '需登录携程 · 登录后点采集' : '暂无可用房价 · 点击重试');
-          window.__hrCollectStatus = requiresLogin ? 'need_login' : 'failed';
+          const requiresLogin = stats.requiresLogin;
+          const pageLoggedIn = readPageLoginState() === true;
+          if (requiresLogin && pageLoggedIn) {
+            status.textContent = '已登录携程，但暂未返回可售价格，请刷新或更换日期后重试';
+            setResult(false, '已登录 · 未返回价格 · 点击重试');
+            window.__hrCollectStatus = 'failed';
+          } else {
+            status.textContent = requiresLogin ? '价格需登录，请登录后点采集' : '未读取到可用房价，请确认入住日期和房型是否可订后重试';
+            setResult(false, requiresLogin ? '需登录携程 · 登录后点采集' : '暂无可用房价 · 点击重试');
+            window.__hrCollectStatus = requiresLogin ? 'need_login' : 'failed';
+          }
+          await reportState();
           return;
         }
         const { checkIn, checkOut } = readStayDates() || {};
@@ -385,6 +555,8 @@
           : await Promise.race([upload, new Promise((_, reject) => setTimeout(() => reject(new Error('上传超时，请检查云端连接或稍后重试')), 40000))]);
         const syncStatus = result?.status;
         if (syncStatus === 'synced') {
+          try { window.__hrCollectStatus = 'done_ok'; } catch {}
+          await reportState();
           const roomCount = (normalizedRooms && normalizedRooms.length) || 0;
           const okMsg = `采集成功，已同步至 HotelRadar（${roomCount} 个房型）`;
           setProgress(100, okMsg);
@@ -457,7 +629,93 @@
         clearTimeout(watchdog);
       }
     };
-    button.onclick = doCollect;
+    const finishTask = async (message) => {
+      try {
+        const invoke = window.__TAURI_INTERNALS__?.invoke;
+        if (invoke) await invoke('finish_ctrip_task', { message });
+      } catch {}
+    };
+
+    const addOwnHotel = async () => {
+      const hotel = readHotel();
+      if (!hotel) { status.textContent = '请先打开携程酒店详情页'; return; }
+      if (button.dataset.busy === '1') return;
+      setBusy();
+      button.textContent = '正在加入我的酒店…';
+      try {
+        const invoke = window.__TAURI_INTERNALS__?.invoke;
+        if (!invoke) throw new Error('本地采集桥接未就绪，请重启桌面软件');
+        await invoke('add_ctrip_hotel_to_monitor', {
+          hotelId: hotel.id,
+          hotelName: hotel.name,
+          detailUrl: hotel.url,
+        });
+        status.textContent = `已加入我的酒店：${hotel.name}`;
+        setResult(true, '已加入我的酒店');
+        await finishTask(`已加入我的酒店：${hotel.name}`);
+      } catch (error) {
+        const message = error && error.message ? error.message : String(error);
+        status.textContent = `加入我的酒店失败：${message}`;
+        setResult(false, '加入失败 · 点击重试');
+      }
+    };
+
+    const addCompetitor = async () => {
+      const hotel = readHotel();
+      if (!hotel) { status.textContent = '请先打开竞对酒店详情页'; return; }
+      const task = currentTask();
+      if (!task.mainHotelId) {
+        status.textContent = '缺少竞争圈主酒店，请从竞争圈页重新打开';
+        return;
+      }
+      if (button.dataset.busy === '1') return;
+      setBusy();
+      button.textContent = '正在加入竞争圈…';
+      try {
+        const page = window.__NEXT_DATA__?.props?.pageProps?.hotelDetailResponse || {};
+        const basic = page.hotelBasicInfo || {};
+        const position = page.hotelPositionInfo || {};
+        const invoke = window.__TAURI_INTERNALS__?.invoke;
+        if (!invoke) throw new Error('本地采集桥接未就绪，请重启桌面软件');
+        await invoke('add_ctrip_hotel_to_competitor', {
+          hotelId: hotel.id,
+          hotelName: hotel.name,
+          detailUrl: hotel.url,
+          mainHotelId: task.mainHotelId,
+          city: basic.cityName || basic.city || '',
+          address: basic.address || '',
+          lat: Number.isFinite(Number(position.lat)) ? Number(position.lat) : null,
+          lng: Number.isFinite(Number(position.lng)) ? Number(position.lng) : null,
+        });
+        status.textContent = `已加入竞争圈：${hotel.name}`;
+        setResult(true, '已加入竞争圈');
+        await finishTask(`已加入竞争圈：${hotel.name}`);
+      } catch (error) {
+        const message = error && error.message ? error.message : String(error);
+        status.textContent = `加入竞争圈失败：${message}`;
+        setResult(false, '加入失败 · 点击重试');
+      }
+    };
+
+    const runTaskAction = async () => {
+      const mode = taskMode();
+      if (mode === 'add_competitor') return addCompetitor();
+      if (mode === 'add_own') return addOwnHotel();
+      if (mode === 'bind') {
+        const loginState = readPageLoginState();
+        if (loginState === false) {
+          status.textContent = '还未检测到登录，请先在右上角登录携程账号';
+          return;
+        }
+        // 详情页/新版首页经常不下发 isLogin。此时用户主动点击“已完成登录”即作为确认，
+        // 由 Rust 持久化为待采集验证状态；真正 active 仍需成功采集或页面明确登录。
+        await finishTask(loginState === true ? '携程账号已登录' : '已提交登录确认，下一次采集后验证');
+        return;
+      }
+      return doCollect();
+    };
+
+    button.onclick = runTaskAction;
     // 供桌面端 Rust 调度器直接调用（不依赖按钮是否被点击/禁用），确保自动采集一定能触发
     window.__hrCtripAuto = window.__hrCtripAuto || {};
     window.__hrCtripAuto.collectNow = doCollect;
@@ -477,8 +735,12 @@
     // 携程常有统计/CDN 资源长时间挂起，未登录页面 readyState 可能永远停在 loading；
     // 若因此禁用按钮，自动采集将永远无法触发（只能空等超时）。
     // 采集按钮始终可点；页面未就绪时点击会在采集流程内给出“需登录/未读到房价”的明确提示。
-    panel.append(title, flow, status, track, button);
+    panel.append(title, flow, loginBadge, status, track, button);
     document.body.appendChild(panel);
+    applyTaskUi();
+    renderLoginBadge();
+    setInterval(renderLoginBadge, 1500);
+    window.addEventListener('hr-task-changed', applyTaskUi);
   }
 
   function ensureNavProgress() {
@@ -607,6 +869,8 @@
       if (collecting || attempt !== null) return;
       // 新页面/重开窗口：重置采集状态，避免上一轮 need_login/failed 残留导致立即失败
       try { window.__hrCollectStatus = 'idle'; } catch {}
+      collectRunId = '';
+      lastPriceStats = { hidden: 0, visible: 0 };
       const status = document.getElementById('hr-collector-status');
       const button = document.getElementById('hr-collector-button');
       const onDetail = Boolean(readHotel());
@@ -616,6 +880,7 @@
         button.style.background = '#0f5ead'; button.style.opacity = '1'; button.style.cursor = 'pointer';
         button.textContent = '采集当前酒店';
       }
+      try { window.dispatchEvent(new Event('hr-task-changed')); } catch {}
     };
     if (document.readyState === 'complete') setTimeout(resetPanel, 50);
     else window.addEventListener('load', () => setTimeout(resetPanel, 50), { once: true });
@@ -623,7 +888,8 @@
   })();
   setInterval(() => {
     try {
-      if (observedHotelUrl && observedHotelUrl !== location.href) latest = null;
+      const current = readHotel();
+      if (current && observedHotelId && observedHotelId !== current.id) latest = null;
       if (location.hostname.endsWith('ctrip.com')) ensurePanel();
     } catch {}
   }, 1000);
@@ -659,7 +925,7 @@
   function reportState(render) {
     try {
       const invoke = window.__TAURI_INTERNALS__?.invoke;
-      if (!invoke) return;
+      if (!invoke) return Promise.resolve();
       const host = location.hostname || '';
       const onCtrip = host.endsWith('ctrip.com');
       const onDetail = isDetailPath();
@@ -673,14 +939,16 @@
         if (typeof isLogin === 'boolean') { loggedIn = isLogin; loginKnown = true; }
       } catch {}
       const btn = document.getElementById('hr-collector-button');
-      invoke('ctrip_report_state', { state: {
+      return invoke('ctrip_report_state', { state: {
         render,
         attempt,
+        runId: collectRunId,
         url: location.href,
         onCtrip,
         onDetail,
         loggedIn,
         loginKnown,
+        priceStats: lastPriceStats,
         hasButton: !!btn,
         busy: !!(btn && btn.dataset.busy === '1'),
         readyState: document.readyState,
@@ -688,7 +956,9 @@
         //   idle / collecting / done_ok / need_login / failed
         collectStatus: (window.__hrCollectStatus || 'idle'),
       }}).catch(() => {});
-    } catch {}
+    } catch {
+      return Promise.resolve();
+    }
   }
   window.__hrCtripAuto.report = reportState;
   setInterval(reportState, 3000);

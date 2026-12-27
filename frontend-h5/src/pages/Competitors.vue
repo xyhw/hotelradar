@@ -5,7 +5,7 @@
         <div>
           <div class="title">竞争圈酒店管理</div>
           <div class="sub-text">
-            <template v-if="isCtrip">携程门店的竞争圈候选来自你已添加的其它携程门店（同源对标）；先在「本地携程采集」添加更多携程酒店，即可在此勾选。</template>
+            <template v-if="isCtrip">可以直接从携程详情页逐家添加竞对；添加后仅进入竞争圈，不占「我的酒店」名额。只要套餐名额未满，逐家添加不受整圈调整冷却限制。</template>
             <template v-else>{{ crossBrandEnabled ? '候选覆盖锦江与华住，可跨品牌对比。' : '当前套餐候选仅限本集团酒店，升级专业版可跨集团圈选。' }}手动刷新后锦江、华住各最多展示 10 家；实际可加入竞争圈的数量仍受当前套餐限制。</template>
           </div>
         </div>
@@ -34,17 +34,28 @@
       </div>
     </div>
 
-    <van-popup v-model:show="showPopup" position="bottom" round :style="{ height: '72%' }">
+    <van-popup
+      teleport="body"
+      v-model:show="showPopup"
+      position="bottom"
+      round
+      :class="{ 'competitor-popup-desktop': desktop }"
+      :overlay-class="desktop ? 'competitor-overlay-desktop' : ''"
+      :style="{ height: '72%', width: desktop ? 'calc(100vw - 236px)' : '100vw', left: desktop ? '236px' : '0' }"
+    >
       <div class="popup-wrap">
         <div class="popup-header">
         <div class="popup-title">管理竞争圈酒店</div>
         <div class="popup-sub">{{ currentMonitor?.name || '' }}</div>
         <div class="popup-tip">
-          最多选择 {{ competitorLimit }} 家。{{ crossBrandEnabled ? '候选为' + CROSS_BRAND_LABEL_TEXT + '品牌。' : '当前套餐仅支持本集团候选。' }}{{ cooldownDays > 0 ? `每店每 ${cooldownDays} 天可调整 1 次。` : '' }}{{ currentNextAdjustAt ? `下次可调整：${formatTime(currentNextAdjustAt)}` : '' }}
+          最多选择 {{ competitorLimit }} 家。{{ crossBrandEnabled ? '候选为' + CROSS_BRAND_LABEL_TEXT + '品牌。' : '当前套餐仅支持本集团候选。' }}{{ cooldownDays > 0 ? `整圈调整每店每 ${cooldownDays} 天可进行 1 次；从携程逐家添加不受此冷却限制。` : '' }}{{ currentNextAdjustAt ? `下次可调整：${formatTime(currentNextAdjustAt)}` : '' }}
         </div>
         <div class="popup-toolbar">
           <span class="popup-source">{{ candidateSourceText }}</span>
-          <van-button size="small" plain type="primary" :loading="candidateLoading" @click="refreshCandidates">刷新候选</van-button>
+          <div class="toolbar-actions">
+            <van-button v-if="desktop && isCtrip" size="small" type="warning" plain @click="openCtripCompetitorAdd">从携程添加竞对</van-button>
+            <van-button size="small" plain type="primary" :loading="candidateLoading" @click="refreshCandidates">刷新候选</van-button>
+          </div>
         </div>
         <div class="candidate-summary">
           <div class="candidate-tabs" role="tablist" aria-label="按酒店品牌筛选">
@@ -65,11 +76,12 @@
 
         <div class="popup-body">
         <van-empty v-if="candidateLoading && candidates.length===0" description="正在加载候选酒店" />
-        <van-empty v-else-if="isCtrip && candidates.length===0" description="还没有其它携程门店可对标。请先在「本地携程采集」添加至少 1 家其它携程酒店">
-          <van-button size="small" type="primary" plain to="/ctrip-local">去添加携程酒店</van-button>
+        <van-empty v-if="isCtrip && baseCandidates.length===0 && candidateLoading" description="正在加载竞争圈酒店" />
+        <van-empty v-else-if="isCtrip && baseCandidates.length===0" description="还没有竞对酒店。点「从携程添加竞对」，在携程搜索框手动输入酒店名称，打开详情页后加入。">
+          <van-button v-if="desktop" size="small" type="warning" plain @click="openCtripCompetitorAdd">从携程添加竞对</van-button>
         </van-empty>
-        <van-empty v-else-if="candidates.length===0 && !hasGeo" description="待首次采集完成后可圈选竞争酒店" />
-        <van-empty v-else-if="candidates.length===0" description="暂无候选酒店" />
+        <van-empty v-else-if="baseCandidates.length===0 && !hasGeo" description="待首次采集完成后可圈选竞争酒店" />
+        <van-empty v-else-if="baseCandidates.length===0" description="暂无候选酒店" />
         <van-empty v-else-if="filteredCandidates.length===0" description="该品牌暂无候选酒店" />
         <div v-else class="candidate-list">
           <label v-for="item in filteredCandidates" :key="item.hotelId" class="candidate-row">
@@ -92,19 +104,24 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { showToast } from 'vant'
 import { getMonitorList, getCompetitors, updateCompetitors } from '../services/hotels'
 import { providerLabel, CROSS_BRAND_LABEL_TEXT } from '../utils/providers'
 import { currentHotelId as globalHotelId } from '../store/hotelContext'
+import { isDesktopApp, cloudApiBase, openCtripTask, saveUploadSettings } from '../services/desktop'
+import { getStoredAuthToken, getStoredUserId, saveUserId } from '../../../shared/authToken.mjs'
+import http from '../services/http'
 
 const route = useRoute()
+const desktop = isDesktopApp()
 const loading = ref(false)
 const saving = ref(false)
 const monitors = ref<any[]>([])
 const showPopup = ref(false)
 const currentMonitor = ref<any>(null)
+let unlistenTask: any = null
 const currentNextAdjustAt = ref('')
 const canAdjustNow = ref(true)
 const competitorLimit = ref(3)
@@ -117,7 +134,12 @@ const candidateTab = ref<string>('all')
 // B2 套餐门控：跨品牌候选按 competitorCrossBrandEnabled 过滤（免费档仅本集团）；
 // 爷爷条款——存量已选的跨品牌店保持可见可管理（存量保用、新建受限）
 const baseCandidates = computed(() => {
-  const all = candidates.value
+  const all = [...candidates.value]
+  for (const row of currentMonitor.value?.competitorHotels || []) {
+    const id = String(row?.hotelId || '')
+    if (!id || all.some((item: any) => String(item.hotelId) === id)) continue
+    all.push({ ...row, providerId: row.providerId || currentProviderId.value })
+  }
   if (crossBrandEnabled.value) return all
   const pid = String(currentProviderId.value || '')
   if (!pid) return all
@@ -223,7 +245,11 @@ async function loadCompetitorEditor(item: any, refresh = false) {
     const limit = Number(data?.competitorLimit)
     if (Number.isFinite(limit) && limit >= 1) competitorLimit.value = Math.floor(limit)
     candidates.value = Array.isArray(data?.nearbyCandidates) ? data.nearbyCandidates : []
-    selectedIds.value = Array.isArray(data?.competitorHotels) ? data.competitorHotels.map((x: any) => String(x.hotelId)) : []
+    const savedCompetitors = Array.isArray(data?.competitorHotels)
+      ? data.competitorHotels
+      : (Array.isArray(item?.competitorHotels) ? item.competitorHotels : [])
+    currentMonitor.value = { ...item, competitorHotels: savedCompetitors }
+    selectedIds.value = savedCompetitors.map((x: any) => String(x.hotelId))
     candidateSource.value = (data?.nearbySource as any) || ''
     showPopup.value = true
     const currentId = String(item?.hotelId || '')
@@ -231,10 +257,10 @@ async function loadCompetitorEditor(item: any, refresh = false) {
       String(row.hotelId) === currentId
         ? {
             ...row,
-            competitorHotels: data?.competitorHotels || row.competitorHotels || [],
+            competitorHotels: savedCompetitors,
             nearbyCandidates: data?.nearbyCandidates || row.nearbyCandidates || [],
             competitorNextAdjustAt: data?.competitorNextAdjustAt || row.competitorNextAdjustAt || '',
-            _competitorCount: Array.isArray(data?.competitorHotels) ? data.competitorHotels.length : row._competitorCount || 0,
+            _competitorCount: savedCompetitors.length,
             _nextAdjustAt: data?.competitorNextAdjustAt || row._nextAdjustAt || '',
           }
         : row
@@ -286,6 +312,35 @@ async function saveCurrent() {
   }
 }
 
+async function ensureUserId(): Promise<string> {
+  const cached = getStoredUserId()
+  if (cached) return cached
+  const me = await http.get('/api/auth/me')
+  const id = String(me.data?._id || me.data?.id || '')
+  if (id) saveUserId(id)
+  return id
+}
+
+async function openCtripCompetitorAdd() {
+  const monitor = currentMonitor.value
+  if (!monitor?.hotelId) {
+    showToast('请先选择主酒店')
+    return
+  }
+  try {
+    await saveUploadSettings(cloudApiBase(), getStoredAuthToken() || '', await ensureUserId())
+    await openCtripTask({
+      mode: 'add_competitor',
+      mainHotelId: String(monitor.hotelId),
+      mainHotelName: String(monitor.name || ''),
+      returnRoute: route.fullPath,
+    })
+    showToast('请在携程搜索框手动输入竞对酒店名称，打开详情页后点「加入竞争圈」')
+  } catch (e: any) {
+    showToast(e?.message || '打开携程浏览器失败')
+  }
+}
+
 onMounted(async () => {
   await load()
   const qh = String(route.query.h || '').trim()
@@ -295,10 +350,32 @@ onMounted(async () => {
       await openEditor(target)
     }
   }
+  if (desktop) {
+    try {
+      const { listen } = await import('@tauri-apps/api/event')
+      unlistenTask = await listen('hotelradar-ctrip-task-done', async (event: any) => {
+        if (event?.payload?.mode !== 'add_competitor') return
+        const message = String(event?.payload?.message || '')
+        if (message.startsWith('已加入竞争圈：')) {
+          showToast(message)
+          if (currentMonitor.value) await openEditor(currentMonitor.value)
+          else await load()
+        } else {
+          showToast(message || '竞对酒店操作已结束')
+        }
+      })
+    } catch {}
+  }
+})
+
+onUnmounted(() => {
+  if (unlistenTask) unlistenTask()
 })
 </script>
 
 <style scoped>
+:global(.competitor-popup-desktop) { left: 236px !important; width: calc(100vw - 236px) !important; }
+:global(.competitor-overlay-desktop) { left: 236px !important; width: calc(100vw - 236px) !important; }
 .page { padding: 12px; background: #f7f8fa; min-height: 100vh; }
 .title { font-size: 16px; font-weight: 700; color: #222; }
 .sub-text { margin-top: 4px; font-size: 12px; color: #888; }
@@ -319,6 +396,7 @@ onMounted(async () => {
 .popup-sub { margin-top: 6px; font-size: 13px; color: #666; }
 .popup-tip { margin-top: 6px; margin-bottom: 12px; font-size: 12px; color: #999; line-height: 1.6; }
 .popup-toolbar { margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.toolbar-actions { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
 .popup-source { font-size: 12px; color: #999; }
 .candidate-summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
 .candidate-tabs { display: flex; flex: 1; min-width: 0; padding: 3px; gap: 2px; background: #f2f4f7; border-radius: 6px; }

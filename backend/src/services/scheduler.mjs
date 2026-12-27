@@ -309,7 +309,16 @@ export async function runScheduledScrapeOnce() {
 
     // 携程（第四源）改由「桌面端本地执行」：云端不再依赖云 CtripSession 做入队门控，
     // 到期即入队（queued），由桌面端认领执行；登录失效由桌面端上报（CTRIP_LOGIN_WALL）并提示重登。
-    const ctripSessionActive = true;
+    const desktopSession = await CtripSession.findOne({ userId: user._id, source: 'desktop' }).lean().catch(() => null);
+    let ctripSessionActive = true;
+    if (desktopSession) {
+      const verifiedAt = desktopSession.lastVerifiedAt
+        ? new Date(desktopSession.lastVerifiedAt).getTime()
+        : 0;
+      ctripSessionActive = desktopSession.status === 'active'
+        && verifiedAt > 0
+        && Date.now() - verifiedAt < 7 * 86400000;
+    }
 
     const hotelIds = prodHotels.map(h => h.hotelId);
     // 间隔推进基准用 servedAt（本次数据交付给该用户的时间），不是 scrapedAt（供应商真实抓取时间）。

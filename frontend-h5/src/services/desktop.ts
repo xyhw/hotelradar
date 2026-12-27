@@ -13,11 +13,44 @@ export async function openCtripBrowser(): Promise<void> {
   await invoke('open_ctrip_browser')
 }
 
+export type CtripTaskMode = 'bind' | 'add_own' | 'add_competitor' | 'collect'
+export type CtripTask = {
+  mode: CtripTaskMode
+  mainHotelId?: string
+  mainHotelName?: string
+  returnRoute?: string
+}
+
+export async function openCtripTask(task: CtripTask): Promise<void> {
+  if (!isDesktopApp()) return
+  const { invoke } = await import('@tauri-apps/api/core')
+  await invoke('open_ctrip_browser', { task })
+}
+
 // 打开/复用携程窗口并导航到指定酒店详情页
 export async function openCtripDetail(url: string): Promise<void> {
   if (!isDesktopApp()) return
   const { invoke } = await import('@tauri-apps/api/core')
   await invoke('open_ctrip_detail', { url })
+}
+
+export async function openCtripDetailTask(url: string, task: CtripTask): Promise<void> {
+  if (!isDesktopApp()) return
+  const { invoke } = await import('@tauri-apps/api/core')
+  await invoke('open_ctrip_detail', { url, task })
+}
+
+export type CtripLoginStatus = {
+  userId: string
+  status: 'unbound' | 'bound_unverified' | 'active' | 'expired'
+  state: { loggedIn?: boolean; status?: string; checkedAt?: number; source?: string } | null
+  cookie: { hasCticket?: boolean; hasLoginUid?: boolean; cticketExpiresAt?: number; reason?: string }
+}
+
+export async function ctripLoginStatus(): Promise<CtripLoginStatus> {
+  if (!isDesktopApp()) return { userId: '', status: 'unbound', state: null, cookie: {} }
+  const { invoke } = await import('@tauri-apps/api/core')
+  return invoke<CtripLoginStatus>('ctrip_login_status')
 }
 
 export async function saveUploadSettings(apiBase: string, token: string, userId = ''): Promise<void> {

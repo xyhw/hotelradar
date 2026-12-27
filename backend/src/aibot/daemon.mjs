@@ -331,7 +331,7 @@ export function buildDbDepsFromModels(
     // 「我的酒店」指令:该账号监控中的全部酒店 + 最新价
     listUserHotels: async (userId) => {
       const { isMainFormRecord } = await import('../services/compareService.mjs');
-      const hotels = await MonitorList.find({ userId, isActive: true }).sort({ addedAt: 1 }).lean();
+      const hotels = await MonitorList.find({ userId, isActive: true, role: { $ne: 'competitor' } }).sort({ addedAt: 1 }).lean();
       const rows = [];
       for (const h of hotels) {
         const rec = await ScrapeRecord.findOne({ hotelId: h.hotelId }).sort({ scrapedAt: -1 }).lean();
@@ -389,7 +389,7 @@ export function buildDbDepsFromModels(
     // 单聊「全部门店概览」:该账号全部监控店 + 最新价 + 今日告警数。
     // 排序:告警数降序,其次保持添加时间升序(稳定排序)。
     listAllHotelsOverview: async (userId) => {
-      const hotels = await MonitorList.find({ userId, isActive: true }).sort({ addedAt: 1 }).lean();
+      const hotels = await MonitorList.find({ userId, isActive: true, role: { $ne: 'competitor' } }).sort({ addedAt: 1 }).lean();
       // 「今日」按北京时间(Asia/Shanghai)算,与日报/采集播报口径一致
       const dayStart = shanghaiDayStart();
       const rows = [];
@@ -526,7 +526,7 @@ export function buildDbDepsFromModels(
         if (hintHotel?.city) city = hintHotel.city;
       }
       if (!city) {
-        const first = await MonitorList.findOne({ userId, isActive: true }).lean().catch(() => null);
+        const first = await MonitorList.findOne({ userId, isActive: true, role: { $ne: 'competitor' } }).lean().catch(() => null);
         if (first?.city) city = first.city;
       }
       const targetCity = city || '上海';

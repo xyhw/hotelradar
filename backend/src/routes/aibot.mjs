@@ -259,7 +259,7 @@ router.delete('/bots/:id', authenticate, async (req, res, next) => {
 // 返回「我的酒店 × 绑定状态」合并列表,UI 直接渲染
 router.get('/bindings', authenticate, async (req, res, next) => {
   try {
-    const hotels = await MonitorList.find({ userId: req.user._id }).sort({ addedAt: 1 }).lean();
+    const hotels = await MonitorList.find({ userId: req.user._id, role: { $ne: 'competitor' } }).sort({ addedAt: 1 }).lean();
     const bindings = await AibotBinding.find({ userId: req.user._id }).select('+webhookKey');
       const bindingBots = await AibotBot.find({ _id: { $in: bindings.map((b) => b.botRef).filter(Boolean) } }).select('_id label').lean();
       const bindingBotLabels = new Map(bindingBots.map((bot) => [String(bot._id), bot.label || '']));

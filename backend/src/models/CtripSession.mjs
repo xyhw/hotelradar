@@ -26,6 +26,10 @@ const ctripSessionSchema = new mongoose.Schema({
     default: 'rebinding',
     index: true,
   },
+  // qr=云端扫码绑定；desktop=Windows 本地携程浏览器登录态
+  source: { type: String, enum: ['qr', 'desktop'], default: 'qr', index: true },
+  // 桌面端携程会员身份哈希（不上传原始 cookie / 会员号）
+  memberHash: { type: String, default: '' },
   // 最近一次扫码登录成功时间
   lastLoginAt: { type: Date, default: null },
   // 最近一次采集探出登录墙的时间（fail-fast 与运维定位用）

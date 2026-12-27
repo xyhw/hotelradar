@@ -6,7 +6,8 @@ import ScrapeRecord from '../models/ScrapeRecord.mjs';
 import ScrapeJob from '../models/ScrapeJob.mjs';
 import { persistLocalCtripScrape, spawnFuture7dJob, spawnCompetitorJob } from '../services/scrapeService.mjs';
 import { normalizeProviderContext } from '../services/providerCatalog.mjs';
-import { parseRoomListResponse } from '../lib/ctrip-browser.mjs';
+import { extractCtripHotelId, parseRoomListResponse } from '../lib/ctrip-browser.mjs';
+import { markCtripSessionStatus } from '../services/ctripSessionService.mjs';
 
 // 采集成功时回写本店坐标（供竞争圈 geo 候选生成）：仅在当前为空且本次采集有效时写入，避免覆盖已有正确坐标。
 async function backfillHotelCoords(model, hotel, lat, lng) {
@@ -54,6 +55,12 @@ const payloadSchema = Joi.object({
   roomList: Joi.object().unknown(true).max(500).allow(null),
 });
 
+const sessionStatusSchema = Joi.object({
+  status: Joi.string().valid('unbound', 'bound_unverified', 'active', 'expired').required(),
+  memberHash: Joi.string().max(128).allow('').default(''),
+  checkedAt: Joi.date().iso().allow(null),
+});
+
 export function createDesktopCtripRouter({ deps = {} } = {}) {
   const router = Router();
   const monitorModel = deps.monitorModel || MonitorList;
@@ -61,6 +68,33 @@ export function createDesktopCtripRouter({ deps = {} } = {}) {
   const jobModel = deps.jobModel || ScrapeJob;
   const persist = deps.persist || persistLocalCtripScrape;
   const auth = deps.authenticate || authenticate;
+  const markSession = deps.markSessionStatus || markCtripSessionStatus;
+
+  router.post('/session/status', auth, async (req, res, next) => {
+    try {
+      const { error, value } = sessionStatusSchema.validate(req.body, { abortEarly: false, stripUnknown: true });
+      if (error) return res.status(400).json({ error: '登录态格式无效', details: error.details.map((item) => item.message) });
+      const now = value.checkedAt ? new Date(value.checkedAt) : new Date();
+      // Desktop's explicit login confirmation is enough to allow local collection; it is not
+      // an actual verification, so keep lastVerified* untouched until a scrape succeeds/fails.
+      const storedStatus = value.status === 'bound_unverified' ? 'active' : value.status;
+      const patch = { source: 'desktop' };
+      if (value.status === 'active') {
+        patch.lastVerifiedResult = 'ok';
+        patch.lastVerifiedAt = now;
+      } else if (value.status === 'expired') {
+        patch.lastVerifiedResult = 'login_wall';
+        patch.lastVerifiedAt = now;
+        patch.lastLoginWallAt = now;
+      } else if (value.status === 'unbound') {
+        patch.lastVerifiedResult = 'no_session';
+        patch.lastVerifiedAt = now;
+      }
+      if (value.memberHash) patch.memberHash = value.memberHash;
+      await markSession(req.user._id, { status: storedStatus, patch });
+      res.json({ ok: true, status: value.status, storedStatus });
+    } catch (err) { next(err); }
+  });
 
   router.post('/collect', auth, async (req, res, next) => {
     try {
@@ -68,10 +102,7 @@ export function createDesktopCtripRouter({ deps = {} } = {}) {
       if (error) return res.status(400).json({ error: '本地采集数据格式无效', details: error.details.map((item) => item.message) });
       if (payload.checkOut <= payload.checkIn) return res.status(400).json({ error: '离店日期必须晚于入住日期' });
       const detail = new URL(payload.detailUrl);
-      const queryHotelId = detail.searchParams.get('hotelId') || detail.searchParams.get('hotelid') || '';
-      const isLegacyDetail = new RegExp(`^/hotels?/${payload.hotelId}\\.html$`).test(detail.pathname);
-      const isQueryDetail = /^\/hotels?\/detail\/?$/.test(detail.pathname) && queryHotelId === payload.hotelId;
-      if (detail.hostname !== 'hotels.ctrip.com' || (!isLegacyDetail && !isQueryDetail)) {
+      if (detail.hostname !== 'hotels.ctrip.com' || extractCtripHotelId(payload.detailUrl) !== payload.hotelId) {
         return res.status(400).json({ error: '携程酒店详情地址与酒店 ID 不匹配' });
       }
       if (payload.roomList) {

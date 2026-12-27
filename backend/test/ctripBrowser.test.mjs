@@ -17,6 +17,24 @@ import {
   extractHotelPosition,
 } from '../src/lib/ctrip-browser.mjs';
 
+describe('extractCtripHotelId', () => {
+  it('supports IDs and all supported Ctrip hotel-detail URL formats', () => {
+    assert.equal(extractCtripHotelId('123'), '123');
+    assert.equal(extractCtripHotelId('https://hotels.ctrip.com/hotels/123.html'), '123');
+    assert.equal(extractCtripHotelId('https://hotels.ctrip.com/hotels/detail?hotelId=123'), '123');
+    assert.equal(
+      extractCtripHotelId('https://hotels.ctrip.com/hotels/Zhongmu-hotel-detail-48562599/Vienna-Hotel'),
+      '48562599',
+    );
+  });
+
+  it('rejects URLs outside hotel detail routes and domains', () => {
+    assert.equal(extractCtripHotelId('https://hotels.ctrip.com/hotels/list?hotelId=123'), '');
+    assert.equal(extractCtripHotelId('https://hotels.ctrip.com/search/hotel-detail-123/Vienna'), '');
+    assert.equal(extractCtripHotelId('https://hotels.ctrip.com.evil.example/hotels/123.html'), '');
+  });
+});
+
 // —— fixture 构造器（还原真机字段形态）——
 function phys(id, name, extra = {}) {
   return {

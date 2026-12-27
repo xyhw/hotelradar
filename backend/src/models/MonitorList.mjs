@@ -24,12 +24,20 @@ const competitorHotelSchema = new mongoose.Schema({
   brand: { type: String, default: '' },
   city: { type: String, default: '' },
   cityCode: { type: String, default: '' },
+  address: { type: String, default: '' },
+  detailUrl: { type: String, default: '' },
+  lat: { type: Number, default: null },
+  lng: { type: Number, default: null },
   distance: { type: Number, default: null },
+  source: { type: String, default: '' },
+  addedAt: { type: Date, default: null },
 }, { _id: false });
 
 const monitorListSchema = new mongoose.Schema({
   userId:   { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
   hotelId:  { type: String, required: true },
+  // own=用户自己的酒店；competitor=为竞对采集而存在的隐藏目标（不出现在“我的酒店”）
+  role:     { type: String, enum: ['own', 'competitor'], default: 'own', index: true },
   providerId: { type: String, default: 'jinjiang' },
   providerHotelId: { type: String, default: '' },
   name:     { type: String, default: '' },

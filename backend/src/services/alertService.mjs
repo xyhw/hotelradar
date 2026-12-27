@@ -458,6 +458,7 @@ export async function checkCompareAlerts(userId, hotelId, latest) {
 
   const monitor = await MonitorList.findOne({ userId, hotelId: String(hotelId) }).lean();
   if (!monitor) return;
+  if (monitor.role === 'competitor') return;
 
   // 竞对列表：主店最新快照的 nearby（与 compare 口径一致）
   const myLatest = await ScrapeRecord.findOne({ userId, hotelId: String(hotelId) })
@@ -684,6 +685,8 @@ export async function checkCompareAlerts(userId, hotelId, latest) {
 export async function checkAlerts(userId, hotelId, latest) {
   const user = await User.findById(userId);
   if (!user || !user.isPlanActive()) return;
+  const monitor = await MonitorList.findOne({ userId, hotelId: String(hotelId) }).lean();
+  if (monitor?.role === 'competitor') return;
 
   // B2 套餐重设计：免费版解锁告警检测（企微私聊通道全员开放），种子规则按档位预算
   const planDef = await getUserEntitlements(user);

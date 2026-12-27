@@ -1,6 +1,7 @@
 // src/routes/hotels.mjs - 酒店搜索与竞品列表
 import { Router } from 'express';
 import { authenticate } from '../middleware/auth.mjs';
+import { ctripCompetitorAddLimiter } from '../middleware/rateLimiter.mjs';
 import MonitorList from '../models/MonitorList.mjs';
 import ScrapeRecord from '../models/ScrapeRecord.mjs';
 import { searchHotels, searchNearby } from '../services/hotelSearch.mjs';
@@ -130,7 +131,7 @@ router.get('/geo-search', authenticate, async (req, res, next) => {
 router.get('/monitor', authenticate, async (req, res, next) => {
   try {
     const { status = 'all' } = req.query;
-    const query = { userId: req.user._id };
+    const query = { userId: req.user._id, role: { $ne: 'competitor' } };
     if (status === 'active') query.isActive = true;
     if (status === 'paused') query.isActive = false;
     const list = await MonitorList.find(query).sort({ updatedAt: -1, addedAt: -1 });
@@ -168,7 +169,7 @@ router.get('/monitor/:hotelId/competitors', authenticate, async (req, res, next)
       // 方案 A（同源）：携程门店的竞争圈候选 = 该用户其它携程门店（携程对标携程）。
       // 这些店本身也在被主采，直接用它们各自最新的 ScrapeRecord 作为对标价，无需额外抓取。
       const ctripSiblings = await MonitorList.find(
-        { userId: req.user._id, providerId: 'ctrip', hotelId: { $ne: item.hotelId }, isActive: true },
+        { userId: req.user._id, providerId: 'ctrip', hotelId: { $ne: item.hotelId }, isActive: true, role: { $ne: 'competitor' } },
         { hotelId: 1, providerId: 1, providerHotelId: 1, name: 1, brand: 1, city: 1, cityCode: 1, address: 1, detailUrl: 1, lat: 1, lng: 1 }
       ).lean();
       if (ctripSiblings.length) {
@@ -301,6 +302,7 @@ router.put('/monitor/:hotelId/competitors', authenticate, async (req, res, next)
     // 冷却标记由 guard 按档位返回(0=不限并清空旧硬编码遗留标记)
     item.competitorNextAdjustAt = verdict.competitorNextAdjustAt;
     await item.save();
+    await deactivateUnusedCompetitorTargets(req.user._id);
 
     res.json({
       ok: true,
@@ -311,6 +313,134 @@ router.put('/monitor/:hotelId/competitors', authenticate, async (req, res, next)
     });
   } catch (err) { next(err); }
 });
+
+async function deactivateUnusedCompetitorTargets(userId) {
+  const ownHotels = await MonitorList.find({
+    userId,
+    isActive: true,
+    role: { $ne: 'competitor' },
+  }).lean();
+  const referenced = new Set();
+  for (const hotel of ownHotels) {
+    for (const competitor of hotel.competitorHotels || []) {
+      if (competitor?.hotelId) referenced.add(String(competitor.hotelId));
+    }
+  }
+  await MonitorList.updateMany(
+    { userId, role: 'competitor', hotelId: { $nin: [...referenced] } },
+    { $set: { isActive: false } },
+  );
+}
+
+router.post('/monitor/:hotelId/competitors/from-ctrip',
+  ctripCompetitorAddLimiter,
+  authenticate,
+  opLog('competitor.add_from_ctrip', (req) => ({ target: req.params.hotelId, hotelId: req.body?.providerHotelId })),
+  async (req, res, next) => {
+    try {
+      const mainHotelId = String(req.params.hotelId || '');
+      const item = await MonitorList.findOne({
+        userId: req.user._id,
+        hotelId: mainHotelId,
+        role: { $ne: 'competitor' },
+      });
+      if (!item) return res.status(404).json({ error: '我的酒店不存在' });
+
+      const providerHotelId = String(req.body?.providerHotelId || '').trim();
+      if (!/^\d+$/.test(providerHotelId)) {
+        return res.status(400).json({ error: '仅支持携程酒店' });
+      }
+      const mainProvider = normalizeProviderContext(item);
+      if (mainProvider.providerId !== 'ctrip') {
+        return res.status(400).json({ error: '携程酒店只能添加到携程主店的竞争圈', code: 'CTRIP_MAIN_REQUIRED' });
+      }
+      const ctx = normalizeProviderContext({
+        providerId: 'ctrip',
+        providerHotelId,
+        hotelId: `ctrip:${providerHotelId}`,
+      });
+      if (ctx.hotelId === mainHotelId) {
+        return res.status(400).json({ error: '不能把自己的酒店加为竞对' });
+      }
+      const own = await MonitorList.exists({
+        userId: req.user._id,
+        providerId: 'ctrip',
+        providerHotelId,
+        role: { $ne: 'competitor' },
+      });
+      if (own) {
+        return res.status(409).json({ error: '该酒店已在你的酒店列表中，不能加为竞对', code: 'OWN_HOTEL' });
+      }
+
+      const entitlements = await getUserEntitlements(req.user);
+      const limit = Number(entitlements?.competitorLimit) || 3;
+      const current = Array.isArray(item.competitorHotels) ? item.competitorHotels : [];
+      const existing = current.find((row) => String(row.hotelId) === ctx.hotelId);
+      // 携程手动添加是逐个消费套餐名额，不替换/重配整圈；已有冷却不能阻止尚有名额的增量添加。
+      // 完整圈选 PUT 仍按 competitorChangeCooldownDays 限制变更频率。
+      if (!existing && current.length >= limit) {
+        return res.status(403).json({ error: `竞争圈最多 ${limit} 家`, code: 'competitor_limit' });
+      }
+
+      const detailUrl = String(req.body?.detailUrl || '').trim()
+        || buildHotelDetailUrl(ctx.hotelId, { providerId: 'ctrip', providerHotelId });
+      const row = normalizeCompetitorRows([{
+        hotelId: ctx.hotelId,
+        providerId: 'ctrip',
+        providerHotelId,
+        name: String(req.body?.name || '').trim(),
+        city: String(req.body?.city || '').trim(),
+        cityCode: String(req.body?.cityCode || '').trim(),
+        address: String(req.body?.address || '').trim(),
+        detailUrl,
+        lat: req.body?.lat,
+        lng: req.body?.lng,
+        source: 'ctrip_manual',
+        addedAt: new Date(),
+      }], 1)[0];
+      if (!row) return res.status(400).json({ error: '缺少酒店名称' });
+
+      if (!existing) {
+        item.competitorHotels = [...current, row];
+        item.nearbyHotelIds = item.competitorHotels.map((x) => x.hotelId).filter(Boolean);
+        item.competitorUpdatedAt = new Date();
+        await item.save();
+      }
+
+      await MonitorList.findOneAndUpdate(
+        { userId: req.user._id, hotelId: ctx.hotelId },
+        {
+          $set: {
+            role: 'competitor',
+            providerId: 'ctrip',
+            providerHotelId,
+            name: row.name,
+            city: row.city,
+            cityCode: row.cityCode,
+            address: row.address,
+            detailUrl: row.detailUrl,
+            lat: row.lat,
+            lng: row.lng,
+            isActive: true,
+            addedAt: new Date(),
+          },
+        },
+        { upsert: true, new: true, setDefaultsOnInsert: true },
+      );
+      const hidden = await MonitorList.findOne({ userId: req.user._id, hotelId: ctx.hotelId }).lean();
+      if (hidden) {
+        triggerScrape(req.user, [hidden], { manual: true, source: 'competitor_add' })
+          .catch((e) => console.error('[competitor.add_from_ctrip] immediate scrape failed:', e?.message || e));
+      }
+
+      res.json({
+        ok: true,
+        already: Boolean(existing),
+        competitorHotels: item.competitorHotels || [],
+        competitorLimit: limit,
+      });
+    } catch (err) { next(err); }
+  });
 
 // POST /api/hotels/monitor - 添加监控酒店
 router.post('/monitor',
@@ -331,11 +461,11 @@ router.post('/monitor',
       || (ctx.providerId === 'ctrip' ? `携程酒店 ${ctx.providerHotelId}` : '');
     if (!resolvedName) return res.status(400).json({ error: '缺少酒店信息' });
 
-    const count = await MonitorList.countDocuments({ userId: req.user._id, isActive: true });
+    const count = await MonitorList.countDocuments({ userId: req.user._id, isActive: true, role: { $ne: 'competitor' } });
     const entitlements = await getUserEntitlements(req.user);
     const hotelLimit = Number(entitlements?.hotelLimit ?? 1);
     // 若该店已在监控列表（重复添加/幂等更新），不占用新名额、不拦截。
-    const alreadyMonitored = await MonitorList.exists({ userId: req.user._id, hotelId: ctx.hotelId });
+    const alreadyMonitored = await MonitorList.exists({ userId: req.user._id, hotelId: ctx.hotelId, role: { $ne: 'competitor' } });
     if (!alreadyMonitored && count >= hotelLimit) {
       return res.status(403).json({ error: `当前套餐最多监控 ${hotelLimit} 家酒店，请升级套餐` });
     }
@@ -372,6 +502,7 @@ router.post('/monitor',
       { userId: req.user._id, hotelId: ctx.hotelId },
       {
         hotelId: ctx.hotelId,
+        role: 'own',
         providerId: ctx.providerId,
         providerHotelId: ctx.providerHotelId,
         name: resolvedName,

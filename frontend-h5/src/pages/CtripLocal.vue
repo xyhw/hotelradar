@@ -16,7 +16,16 @@
     <section class="local-hero">
       <div class="eyebrow">本地采集中心</div>
       <h1>本地携程采集</h1>
-      <p>先在下方「打开携程浏览器」里<strong>登录你的携程账号</strong>完成绑定，再在同一个携程窗口里搜索并打开目标酒店，点击右下角「采集当前酒店」即可。价格、房型和库存由你的电脑采集，先存本地，自动同步到云端后继续由现有服务加工、通知和生成报表。</p>
+      <div v-if="desktop" class="ctrip-account-card" :class="'is-' + ctripSession.tone">
+        <div class="account-copy">
+          <span class="dot"></span>
+          <div><strong>{{ ctripSession.title }}</strong><small>{{ ctripSession.text }}</small></div>
+        </div>
+        <button v-if="ctripSession.status !== 'active'" type="button" :disabled="opening" @click="openBrowser">
+          {{ ctripSession.status === 'expired' ? '重新登录' : '登录携程' }}
+        </button>
+      </div>
+      <p>登录和酒店操作共用一个携程浏览器窗口。先登录携程账号，再按需要采集价格或添加酒店。</p>
       <ol class="hero-steps">
         <li><span>1</span>打开携程浏览器并登录携程账号（绑定登录态）</li>
         <li><span>2</span>在携程窗口搜索并打开目标酒店详情页</li>
@@ -24,10 +33,14 @@
       </ol>
       <button v-if="desktop" class="browser-button" type="button" :disabled="opening" @click="openBrowser">
         <span class="browser-icon" aria-hidden="true">↗</span>
-        <span><strong>{{ opening ? '正在打开…' : '打开携程浏览器并登录携程' }}</strong><small>先登录携程账号完成绑定，再搜索目标酒店</small></span>
+        <span><strong>{{ opening ? '正在打开…' : (ctripSession.status === 'active' ? '打开携程浏览器采集价格' : '打开携程浏览器登录携程') }}</strong><small>{{ ctripSession.status === 'active' ? '登录状态有效，可打开已添加酒店采集价格' : '登录后即可添加酒店和采集价格' }}</small></span>
+      </button>
+      <button v-if="desktop" class="browser-button" type="button" :disabled="opening" @click="openOwnHotelSearch">
+        <span class="browser-icon" aria-hidden="true">＋</span>
+        <span><strong>搜索并添加酒店到「我的酒店」</strong><small>打开酒店详情页后点右下角「加入我的酒店」</small></span>
       </button>
       <form v-if="desktop" class="settings-form" @submit.prevent="addCtripHotel">
-        <label>添加携程酒店到「我的酒店」（粘贴详情页链接或酒店 ID，采集前需先添加）<input v-model.trim="ctripLink" placeholder="https://hotels.ctrip.com/hotels/123456.html 或 123456" /></label>
+        <label>添加携程酒店到「我的酒店」（支持详情页链接或酒店 ID）<input v-model.trim="ctripLink" placeholder="粘贴携程酒店详情页链接，或输入酒店 ID" /></label>
         <button type="submit" :disabled="addingCtrip">{{ addingCtrip ? '添加中…' : '添加并打开' }}</button>
       </form>
       <div v-else class="mobile-notice">请使用 Windows 桌面软件执行携程本地采集；你仍可在手机端查看已同步的酒店数据。</div>
@@ -119,9 +132,10 @@
 
 <script setup lang="ts">
 import { reactive, ref, computed, onMounted, onUnmounted } from 'vue'
-import { isDesktopApp, cloudApiBase, openCtripBrowser, openCtripDetail, saveUploadSettings, outboxStats, syncOutbox, localCollections, localCollectionDetail, clearSyncedCollections, retryFailedCollections, type LocalCollection, type LocalCollectionDetail } from '../services/desktop'
+import { isDesktopApp, cloudApiBase, openCtripTask, openCtripDetailTask, ctripLoginStatus, saveUploadSettings, outboxStats, syncOutbox, localCollections, localCollectionDetail, clearSyncedCollections, retryFailedCollections, type LocalCollection, type LocalCollectionDetail } from '../services/desktop'
 import { addMonitor } from '../services/hotels'
 import { getStoredAuthToken, getStoredUserId, saveUserId } from '../../../shared/authToken.mjs'
+import { extractCtripHotelId } from '../../../shared/ctripHotel.mjs'
 import http from '../services/http'
 
 const desktop = isDesktopApp()
@@ -171,9 +185,16 @@ const detail = ref<any>(null)
 const detailRooms = ref<any[]>([])
 const notice = ref('')
 const loginExpired = ref(false)
+const ctripSession = reactive({
+  tone: 'unknown',
+  status: 'unbound' as 'unbound' | 'bound_unverified' | 'active' | 'expired',
+  title: '携程账号检测中',
+  text: '正在读取本机携程登录态…',
+})
 const ctripLink = ref('')
 const addingCtrip = ref(false)
 let timer: any = null
+let unlistenTask: any = null
 
 function showNotice(msg: string) {
   notice.value = msg
@@ -190,7 +211,41 @@ function onLoginExpired() {
 }
 function onCollectNotice(e: any) {
   loginExpired.value = false
+  try { sessionStorage.removeItem('hr-ctrip-login-expired') } catch {}
+  void loadCtripSession()
   showNotice((e && e.detail) || '采集成功，已同步至 HotelRadar')
+}
+
+async function loadCtripSession() {
+  try {
+    const status = await ctripLoginStatus()
+    if (status.status === 'active') {
+      ctripSession.tone = 'ok'
+      ctripSession.status = 'active'
+      ctripSession.title = '携程账号已登录'
+      ctripSession.text = '最近一次采集已验证，登录态有效'
+    } else if (status.status === 'expired') {
+      ctripSession.tone = 'bad'
+      ctripSession.status = 'expired'
+      ctripSession.title = '携程登录需重新验证'
+      ctripSession.text = '采集已暂停，请重新登录携程账号'
+    } else if (status.status === 'bound_unverified') {
+      ctripSession.tone = 'warn'
+      ctripSession.status = 'bound_unverified'
+      ctripSession.title = '携程账号待验证'
+      ctripSession.text = '本机有登录凭据，完成一次采集后确认'
+    } else {
+      ctripSession.tone = 'bad'
+      ctripSession.status = 'unbound'
+      ctripSession.title = '携程账号未绑定'
+      ctripSession.text = '打开携程浏览器登录后即可采集酒店价格'
+    }
+  } catch {
+    ctripSession.tone = 'unknown'
+    ctripSession.status = 'bound_unverified'
+    ctripSession.title = '携程账号待验证'
+    ctripSession.text = '暂时无法读取本机登录态'
+  }
 }
 
 async function showDetail(id: string) {
@@ -273,24 +328,32 @@ async function openBrowser() {
   error.value = ''
   try {
     await saveUploadSettings(apiBase, getStoredAuthToken() || '', await ensureUserId())
-    await openCtripBrowser()
+    await openCtripTask({
+      mode: ctripSession.status === 'active' ? 'collect' : 'bind',
+      returnRoute: '/ctrip-local',
+    })
+    await loadCtripSession()
   } catch (cause) { error.value = cause instanceof Error ? cause.message : '打开失败，请检查 HotelRadar 登录状态' } finally { opening.value = false }
 }
 
-// 从“携程详情页链接或纯 ID”中解析 hotelId
-function parseCtripHotelId(input: string): string {
-  const s = String(input || '').trim()
-  if (!s) return ''
-  if (/^\d+$/.test(s)) return s
-  const m = s.match(/hotels?\/(\d+)\.html/) || s.match(/hotels?\/(\d+)/) || s.match(/hotelId=(\d+)/i)
-  return m ? m[1] : ''
+async function openOwnHotelSearch() {
+  opening.value = true
+  error.value = ''
+  try {
+    await saveUploadSettings(apiBase, getStoredAuthToken() || '', await ensureUserId())
+    await openCtripTask({ mode: 'add_own', returnRoute: '/ctrip-local' })
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : '打开失败，请检查 HotelRadar 登录状态'
+  } finally {
+    opening.value = false
+  }
 }
 
 // 添加携程酒店：解析 ID → 加入我的酒店 → 打开携程窗口并导航到该店详情页
 async function addCtripHotel() {
   if (addingCtrip.value) return
   error.value = ''
-  const hotelId = parseCtripHotelId(ctripLink.value)
+  const hotelId = extractCtripHotelId(ctripLink.value)
   if (!hotelId) { error.value = '请输入携程酒店详情页链接或酒店 ID'; return }
   addingCtrip.value = true
   try {
@@ -304,7 +367,10 @@ async function addCtripHotel() {
     if (!res?.ok && !res?.item) throw new Error('添加失败')
     showNotice(`已添加携程酒店 ${hotelId}，正在打开携程…`)
     ctripLink.value = ''
-    await openCtripDetail(`https://hotels.ctrip.com/hotels/${hotelId}.html`)
+    await openCtripDetailTask(`https://hotels.ctrip.com/hotels/${hotelId}.html`, {
+      mode: 'add_own',
+      returnRoute: '/ctrip-local',
+    })
   } catch (cause) {
     const msg = cause instanceof Error ? cause.message : (cause as any)?.payload?.error || String(cause)
     error.value = msg
@@ -313,9 +379,10 @@ async function addCtripHotel() {
   }
 }
 
-onMounted(() => {
+onMounted(async () => {
   if (!desktop) return
   refreshStats()
+  void loadCtripSession()
   loadCollections()
   try {
     const pendingNotice = sessionStorage.getItem('hr-collect-notice')
@@ -325,13 +392,51 @@ onMounted(() => {
   } catch {}
   window.addEventListener('hr-collect-notice', onCollectNotice as any)
   window.addEventListener('hr-ctrip-login-expired', onLoginExpired as any)
-  timer = setInterval(() => { refreshStats(); loadCollections() }, 60000)
+  try {
+    const { listen } = await import('@tauri-apps/api/event')
+    unlistenTask = await listen('hotelradar-ctrip-task-done', async (event: any) => {
+      const payload = event?.payload || {}
+      if (payload.mode === 'bind') {
+        await loadCtripSession()
+        showNotice(payload.message || '携程账号已登录')
+        return
+      }
+      if (payload.mode !== 'add_own' && payload.mode !== 'collect') return
+      loginExpired.value = false
+      await loadCtripSession()
+      await refreshStats()
+      await loadCollections()
+      showNotice(payload.message || '酒店任务已完成')
+    })
+  } catch {}
+  timer = setInterval(() => { refreshStats(); loadCollections(); void loadCtripSession() }, 60000)
 })
-onUnmounted(() => { if (timer) clearInterval(timer); window.removeEventListener('hr-collect-notice', onCollectNotice as any); window.removeEventListener('hr-ctrip-login-expired', onLoginExpired as any) })
+onUnmounted(() => { if (timer) clearInterval(timer); if (unlistenTask) unlistenTask(); window.removeEventListener('hr-collect-notice', onCollectNotice as any); window.removeEventListener('hr-ctrip-login-expired', onLoginExpired as any) })
 </script>
 
 <style scoped>
 .local-page { padding-top: 24px; }
+.ctrip-account-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 10px 0 14px; padding: 12px 14px; border-radius: 12px; background: #f8fafc; border: 1px solid #e2e8f0; }
+.ctrip-account-card .account-copy { display: flex; align-items: flex-start; gap: 9px; min-width: 0; }
+.ctrip-account-card .account-copy div { display: flex; flex-direction: column; gap: 2px; }
+.ctrip-account-card strong { font-size: 14px; color: #0f172a; }
+.ctrip-account-card small { font-size: 12px; color: #64748b; }
+.ctrip-account-card button { flex: 0 0 auto; border: 0; border-radius: 8px; padding: 8px 12px; background: #0f5ead; color: #fff; font-size: 13px; cursor: pointer; }
+.ctrip-account-card .dot { width: 8px; height: 8px; margin-top: 5px; border-radius: 50%; background: #94a3b8; }
+.ctrip-account-card.is-ok { background: #ecfdf5; border-color: #a7f3d0; }
+.ctrip-account-card.is-ok .dot { background: #10b981; }
+.ctrip-account-card.is-warn { background: #fffbeb; border-color: #fde68a; }
+.ctrip-account-card.is-warn .dot { background: #f59e0b; }
+.ctrip-account-card.is-bad { background: #fef2f2; border-color: #fecaca; }
+.ctrip-account-card.is-bad .dot { background: #ef4444; }
+.ctrip-session { display: inline-flex; align-items: center; gap: 7px; margin: 0 0 12px; padding: 6px 10px; border-radius: 999px; font-size: 13px; background: #f1f5f9; color: #475569; }
+.ctrip-session .dot { width: 7px; height: 7px; border-radius: 50%; background: #94a3b8; }
+.ctrip-session.is-ok { background: #ecfdf5; color: #047857; }
+.ctrip-session.is-ok .dot { background: #10b981; }
+.ctrip-session.is-warn { background: #fffbeb; color: #b45309; }
+.ctrip-session.is-warn .dot { background: #f59e0b; }
+.ctrip-session.is-bad { background: #fef2f2; color: #b91c1c; }
+.ctrip-session.is-bad .dot { background: #ef4444; }
 .login-expired-card { position: relative; display: flex; align-items: center; gap: 14px; margin-bottom: 16px; padding: 14px 18px; border-radius: 12px; background: #fff7ed; border: 1px solid #fdba74; }
 .login-expired-card .expired-body { flex: 1; display: flex; flex-direction: column; gap: 3px; }
 .login-expired-card .expired-body strong { color: #b45309; font-size: 15px; }

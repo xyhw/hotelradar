@@ -8,6 +8,12 @@
       <router-link to="/ctrip-local" class="local-nav">
         <span class="local-dot" aria-hidden="true" /><strong>本地携程采集</strong><span>浏览携程 · 本机采集</span>
       </router-link>
+      <div class="desktop-update">
+        <button type="button" :disabled="updateState === 'checking' || updateState === 'downloading'" @click="checkForUpdate">
+          {{ updateButtonLabel }}
+        </button>
+        <span v-if="updateMessage" role="status">{{ updateMessage }}</span>
+      </div>
       <div class="desktop-version">Windows 本地工作台</div>
     </nav>
     <div class="app-shell">
@@ -27,19 +33,38 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, onMounted, onUnmounted } from 'vue'
+import { computed, reactive, ref, onMounted, onUnmounted } from 'vue'
+import { createPortableUpdater } from './services/portableUpdate.mjs'
 import { useRoute, useRouter } from 'vue-router'
 import { isDesktopApp } from './services/desktop'
 
 const active = ref(0)
+type UpdateState = 'idle' | 'checking' | 'available' | 'downloading' | 'current' | 'error'
+const update = reactive<{ status: UpdateState; message: string }>({ status: 'idle', message: '' })
+const updateState = computed(() => update.status)
+const updateMessage = computed(() => update.message)
+const runUpdateAction = createPortableUpdater(update, async (command: string) => {
+  const { invoke } = await import('@tauri-apps/api/core')
+  return invoke(command)
+})
+const updateButtonLabel = computed(() => ({
+  idle: '检查更新',
+  checking: '正在检查…',
+  available: '立即更新',
+  downloading: '正在下载…',
+  current: '检查更新',
+  error: '重试检查',
+}[updateState.value]))
 const route = useRoute()
 const router = useRouter()
 const desktop = isDesktopApp()
 let unlistenCollected: any = null
 let unlistenLoginExpired: any = null
+let updateCheckTimer: ReturnType<typeof window.setTimeout> | null = null
 
 onMounted(async () => {
   if (!desktop) return
+  updateCheckTimer = window.setTimeout(() => { void checkForUpdate().catch(() => {}) }, 1200)
   try {
     const { listen } = await import('@tauri-apps/api/event')
     unlistenCollected = await listen('hotelradar-collected', (event: any) => {
@@ -68,7 +93,12 @@ onMounted(async () => {
     })
   } catch {}
 })
+async function checkForUpdate() {
+  if (desktop) await runUpdateAction()
+}
+
 onUnmounted(() => {
+  if (updateCheckTimer) window.clearTimeout(updateCheckTimer)
   if (unlistenCollected) unlistenCollected()
   if (unlistenLoginExpired) unlistenLoginExpired()
 })
@@ -107,7 +137,11 @@ const showTabbar = computed(() => {
 .local-nav span:last-child { color: #dbeafe; font-size: 12px; }
 .local-nav.router-link-active { outline: 3px solid #bfdbfe; outline-offset: 3px; }
 .local-dot { width: 10px; height: 10px; border-radius: 50%; background: #86efac; box-shadow: 0 0 0 5px rgba(134, 239, 172, .18); }
-.desktop-version { margin-top: auto; color: #94a3b8; font-size: 12px; text-align: center; }
+.desktop-update { display: flex; flex-direction: column; gap: 6px; margin: auto 0 4px; padding: 10px 11px; border: 1px solid #e2e8f0; border-radius: 10px; background: #f8fafc; }
+.desktop-update button { align-self: flex-start; padding: 0; border: 0; color: #0f5ead; background: transparent; font: inherit; font-size: 13px; font-weight: 700; cursor: pointer; }
+.desktop-update button:disabled { opacity: .55; cursor: wait; }
+.desktop-update span { color: #64748b; font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.desktop-version { color: #94a3b8; font-size: 12px; text-align: center; }
 .app-tabbar .local-tab .van-tabbar-item__text { color: #0f5ead; font-weight: 700; }
 
 .shell-ornament {

@@ -20,6 +20,7 @@ import {
   CTRIP_PROFILES_BASE_DIR,
   buildLaunchArgs,
 } from './ctrip-session.mjs';
+import { extractCtripHotelId as extractSharedCtripHotelId } from '../../../shared/ctripHotel.mjs';
 
 // ---- 常量 ----
 export const CTRIP_ROOM_LIST_URL_PATTERN =
@@ -226,19 +227,7 @@ const SEARCH_WAIT_TIMEOUT_MS = 30_000;
 
 // 详情/联想 URL → providerHotelId（/hotels/{id}.html、/hotel/{id}.html 与 /hotels/detail?hotelId={id} 均兼容）
 export function extractCtripHotelId(url) {
-  let u;
-  try {
-    u = new URL(String(url || '').trim());
-  } catch {
-    return '';
-  }
-  const m = u.pathname.match(/\/hotels?\/(\d+)/);
-  if (m) return m[1];
-  if (/^\/hotels?\/detail\/?$/i.test(u.pathname)) {
-    const queryId = u.searchParams.get('hotelId') || u.searchParams.get('hotelid') || '';
-    return /^\d+$/.test(queryId) ? queryId : '';
-  }
-  return '';
+  return extractSharedCtripHotelId(url);
 }
 
 // district「河南-洛阳-洛邑古城/丽景门十字街」→ { province, city, landmark }

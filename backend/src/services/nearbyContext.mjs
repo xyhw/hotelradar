@@ -35,7 +35,13 @@ export function normalizeCompetitorRows(rows = [], limit = 3) {
         brand: String(row?.brand || ''),
         city: String(row?.city || ''),
         cityCode: String(row?.cityCode || ''),
+        address: String(row?.address || ''),
+        detailUrl: String(row?.detailUrl || ''),
+        lat: row?.lat == null ? null : toFiniteNumberOrNull(row.lat),
+        lng: row?.lng == null ? null : toFiniteNumberOrNull(row.lng),
         distance: normalizeProviderDistanceMeters(provider.providerId, row?.distance ?? row?.dis ?? null),
+        source: String(row?.source || ''),
+        addedAt: row?.addedAt || null,
       };
     })
     .filter((row) => row.hotelId && row.name)

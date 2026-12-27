@@ -17,12 +17,26 @@ function withLimiterDefaults(config) {
   };
 }
 
+export function isCtripCompetitorAddRequest(req) {
+  return req.method === 'POST'
+    && /^\/hotels\/monitor\/[^/]+\/competitors\/from-ctrip\/?$/.test(req.path);
+}
+
 export const apiLimiter = rateLimit(withLimiterDefaults({
   windowMs: 15 * 60 * 1000, // 15分钟
   max: 200,
   message: { error: '请求过于频繁，请稍后再试' },
-  // 健康检查探针豁免限流：避免监控/验收脚本被同 IP 的高频业务请求挤爆窗口后误伤
-  skip: (req) => req.path === '/health' || req.originalUrl === '/api/health'
+  // 健康检查与携程竞对添加使用各自限流：不能被普通页面轮询的 IP 总额度误伤。
+  skip: (req) => req.path === '/health'
+    || req.originalUrl === '/api/health'
+    || isCtripCompetitorAddRequest(req),
+}));
+
+// 携程竞对添加必须保留限流，但独立于全站 API 的 IP 桶；一次页面轮询洪峰不应阻断用户提交。
+export const ctripCompetitorAddLimiter = rateLimit(withLimiterDefaults({
+  windowMs: 15 * 60 * 1000,
+  max: 12,
+  message: { error: '携程竞对添加操作过于频繁，请稍后再试' },
 }));
 
 export const authLimiter = process.env.NODE_ENV === 'test'

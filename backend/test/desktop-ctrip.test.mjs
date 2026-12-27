@@ -63,6 +63,75 @@ test('accepts new /hotels/detail?hotelId= detail URLs and rejects mismatched ids
   });
 });
 
+test('accepts Ctrip nearby-hotel SEO detail URLs when the embedded hotel ID matches', async () => {
+  await withServer(createDesktopCtripRouter({ deps: deps() }), async (base) => {
+    const accepted = await fetch(`${base}/api/desktop/ctrip/collect`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ...payload,
+        detailUrl: 'https://hotels.ctrip.com/hotels/Zhongmu-hotel-detail-123/Vienna-Hotel',
+      }),
+    });
+    assert.equal(accepted.status, 201);
+
+    const rejected = await fetch(`${base}/api/desktop/ctrip/collect`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ...payload,
+        detailUrl: 'https://hotels.ctrip.com/hotels/Zhongmu-hotel-detail-456/Vienna-Hotel',
+      }),
+    });
+    assert.equal(rejected.status, 400);
+  });
+});
+
+test('stores desktop login status and maps it for the scheduler', async () => {
+  const calls = [];
+  const injected = deps({
+    markSessionStatus: async (userId, payload) => { calls.push({ userId, ...payload }); return {}; },
+  });
+  await withServer(createDesktopCtripRouter({ deps: injected }), async (base) => {
+    const active = await fetch(`${base}/api/desktop/ctrip/session/status`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ status: 'active', checkedAt: '2026-12-26T01:00:00.000Z' }),
+    });
+    assert.equal(active.status, 200);
+    const expired = await fetch(`${base}/api/desktop/ctrip/session/status`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ status: 'expired' }),
+    });
+    assert.equal(expired.status, 200);
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].status, 'active');
+  assert.equal(calls[0].patch.source, 'desktop');
+  assert.equal(calls[0].patch.lastVerifiedResult, 'ok');
+  assert.equal(calls[1].status, 'expired');
+  assert.equal(calls[1].patch.lastVerifiedResult, 'login_wall');
+  assert.ok(calls[1].patch.lastVerifiedAt instanceof Date);
+});
+
+test('manual desktop login confirmation marks the session as unverified without fabricating a verification result', async () => {
+  let stored = null;
+  const injected = deps({ markSessionStatus: async (userId, payload) => { stored = { userId, ...payload }; return {}; } });
+  await withServer(createDesktopCtripRouter({ deps: injected }), async (base) => {
+    const response = await fetch(`${base}/api/desktop/ctrip/session/status`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ status: 'bound_unverified', checkedAt: '2026-12-26T01:00:00.000Z' }),
+    });
+    assert.equal(response.status, 200);
+  });
+  assert.equal(stored.status, 'active');
+  assert.equal(stored.patch.source, 'desktop');
+  assert.equal(stored.patch.lastVerifiedResult, undefined);
+  assert.equal(stored.patch.lastVerifiedAt, undefined);
+});
+
 test('回写本店坐标：采集带 lat/lng 且本店坐标为空时写入 MonitorList', async () => {
   let updated = null;
   const injected = deps({

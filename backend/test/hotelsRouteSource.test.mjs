@@ -22,4 +22,11 @@ describe('hotels route source', () => {
   it('GET competitors exposes hasGeo for H5 no-coordinate empty state (②-6)', () => {
     assert.equal(routeSource.includes('hasGeo'), true, 'GET /monitor/:hotelId/competitors 响应须携带 hasGeo');
   });
+
+  it('manual Ctrip competitor add keeps competitors out of my-hotel quota', () => {
+    assert.equal(routeSource.includes("'/monitor/:hotelId/competitors/from-ctrip'"), true);
+    assert.equal(routeSource.includes("role: 'competitor'"), true);
+    assert.equal(routeSource.includes("role: { $ne: 'competitor' }"), true);
+    assert.equal(routeSource.includes('deactivateUnusedCompetitorTargets'), true);
+  });
 });

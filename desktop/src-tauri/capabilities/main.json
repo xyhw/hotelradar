@@ -22,6 +22,9 @@
                         "allow-finish-ctrip-collection",
                         "allow-open-ctrip-detail",
                         "allow-clear-upload-settings-token",
-                        "allow-ctrip-report-state"
+                        "allow-ctrip-report-state",
+                        "allow-ctrip-login-status",
+                        "allow-check-portable-update",
+                        "allow-install-portable-update"
                     ]
 }

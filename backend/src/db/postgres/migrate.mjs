@@ -21,7 +21,8 @@ const COLUMNS = {
   system_configs: ['created_at TIMESTAMPTZ NOT NULL DEFAULT now()', 'updated_at TIMESTAMPTZ NOT NULL DEFAULT now()'],
   wechat_configs: ['updated_at TIMESTAMPTZ NOT NULL DEFAULT now()'],
   // 其它历史遗漏
-  monitor_lists: ['brand_code TEXT NOT NULL DEFAULT \'\''],
+  monitor_lists: ['brand_code TEXT NOT NULL DEFAULT \'\'', "role TEXT NOT NULL DEFAULT 'own'"],
+  ctrip_sessions: ["source TEXT NOT NULL DEFAULT 'qr'", "member_hash TEXT NOT NULL DEFAULT ''"],
   users: ['avatar_url TEXT NOT NULL DEFAULT \'\''],
   scrape_records: [
     'updated_at TIMESTAMPTZ NOT NULL DEFAULT now()',

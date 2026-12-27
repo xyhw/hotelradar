@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-finish-ctrip-task"
+description = "Enables the finish_ctrip_task command without any pre-configured scope."
+commands.allow = ["finish_ctrip_task"]
+
+[[permission]]
+identifier = "deny-finish-ctrip-task"
+description = "Denies the finish_ctrip_task command without any pre-configured scope."
+commands.deny = ["finish_ctrip_task"]

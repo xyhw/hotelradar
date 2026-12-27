@@ -14,7 +14,9 @@
     "permissions":  [
                         "allow-collect-ctrip-current-hotel",
                         "allow-add-ctrip-hotel-to-monitor",
+                        "allow-add-ctrip-hotel-to-competitor",
                         "allow-finish-ctrip-collection",
+                        "allow-finish-ctrip-task",
                         "allow-ctrip-report-state"
                     ]
 }

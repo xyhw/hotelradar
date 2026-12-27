@@ -8,10 +8,10 @@ const ScrapeJobSchema = new mongoose.Schema({
   hotelId:   { type: String, required: true, index: true },
   hotelName: { type: String, default: '' },
 
-  // 触发来源：monitor_add=加入监控时立即采集 | manual=用户手动 | scheduler=定时调度 | future7d=未来7天定时任务 | competitor=主采成功后派生的竞争圈采集 | report-pre-scrape=日报前保障采集
+  // 触发来源：monitor_add=加入监控时立即采集 | manual=用户手动 | scheduler=定时调度 | future7d=未来7天定时任务 | competitor=主采成功后派生的竞争圈采集 | competitor_add=用户在携程手动添加竞对后立即采集 | report-pre-scrape=日报前保障采集
   source: {
     type: String,
-    enum: ['monitor_add', 'manual', 'scheduler', 'future7d', 'competitor', 'report-pre-scrape'],
+    enum: ['monitor_add', 'manual', 'scheduler', 'future7d', 'competitor', 'competitor_add', 'report-pre-scrape'],
     required: true,
     index: true,
   },
