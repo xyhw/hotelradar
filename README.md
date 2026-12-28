@@ -56,6 +56,7 @@ pm2 ls
 
 ## 文档与验收
 
+- 普通用户上手指南：`docs/USER_GUIDE.md`
 - 运行手册：`docs/RUNBOOK.md`
 - API：`docs/API_GUIDE.md`
 - 对齐矩阵：`docs/admin-h5-alignment.md`
