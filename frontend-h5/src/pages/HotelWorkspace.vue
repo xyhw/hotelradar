@@ -917,4 +917,24 @@ watch(() => route.query.h, (hotelId) => {
 .step-cond { color: #98a2b3; font-style: normal; }
 .advice-action { font-size: 13px; line-height: 1.7; color: #444; }
 .advice-watch { margin-top: 10px; padding-top: 8px; border-top: 1px dashed #e4e7ec; font-size: 12px; color: #7a5c00; background: #fffbe6; padding: 8px; border-radius: 6px; }
+
+@media (max-width: 380px) {
+  .tab-body { gap: 8px; }
+  .card { padding: 12px; }
+  .section-head-row { align-items: flex-start; gap: 8px; }
+  .section-title { line-height: 1.35; }
+  .quick-actions { flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+  .fresh-hint { max-width: 100px; text-align: right; }
+  .compact-room-row { align-items: flex-start; gap: 5px; padding: 9px 0; }
+  .room-name { white-space: normal; overflow-wrap: anywhere; line-height: 1.35; }
+  .room-mid { margin-top: 2px; }
+  .room-right { min-width: 68px; flex-direction: column; align-items: flex-end; gap: 2px; }
+  .daily-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 4px 8px; padding: 11px 0; }
+  .daily-left { grid-column: 1; }
+  .daily-mid { grid-column: 2; grid-row: 1; }
+  .daily-right { grid-column: 1 / -1; min-width: 0; text-align: left; }
+  .daily-right .stock-tag, .daily-right .risk-badge, .daily-right .ok-badge { white-space: normal; }
+  .scrape-record-row { align-items: flex-start; gap: 6px; flex-wrap: wrap; }
+  .scrape-stock { margin-left: auto; }
+}
 </style>

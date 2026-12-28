@@ -101,7 +101,7 @@ const doSearch = async () => {
   if (!providerId.value.trim()) return showToast('请先选择来源')
   // 携程：云端搜索已下线，改由桌面端本地采集（跳转到本地携程采集页，在携程原页面搜索/添加）
   if (providerId.value === 'ctrip') {
-    showToast('携程酒店请在本地携程采集中添加')
+    showToast('携程采集仅支持 Windows 桌面版，请在「我的」查看说明')
     router.push('/ctrip-local')
     return
   }
@@ -218,5 +218,12 @@ onMounted(async () => {
   flex-shrink: 0;
   display: flex;
   align-items: center;
+}
+
+@media (max-width: 380px) {
+  .source-row { align-items: flex-start; flex-direction: column; gap: 6px; }
+  .result-row { align-items: flex-start; gap: 8px; }
+  .result-title { font-size: 14px; }
+  .result-right .van-button { max-width: 104px; white-space: normal; height: auto; min-height: 32px; line-height: 1.25; }
 }
 </style>

@@ -10,7 +10,7 @@
       </router-link>
       <div class="desktop-version">Windows 本地工作台</div>
     </nav>
-    <div class="app-shell">
+    <div class="app-shell" :class="{ 'has-tabbar': showTabbar }">
     <div class="shell-ornament shell-ornament-a" aria-hidden="true" />
     <div class="shell-ornament shell-ornament-b" aria-hidden="true" />
     <router-view />
@@ -21,7 +21,6 @@
     <van-tabbar-item to="/hotel">我的酒店</van-tabbar-item>
     <van-tabbar-item to="/circle">竞争圈</van-tabbar-item>
     <van-tabbar-item to="/decision">决策中心</van-tabbar-item>
-    <van-tabbar-item to="/ctrip-local" class="local-tab">携程采集</van-tabbar-item>
     <van-tabbar-item to="/profile">我的</van-tabbar-item>
   </van-tabbar>
 </template>
@@ -92,6 +91,10 @@ const showTabbar = computed(() => {
   position: relative;
 }
 
+.app-shell.has-tabbar .page {
+  padding-bottom: calc(var(--page-padding-bottom) + env(safe-area-inset-bottom));
+}
+
 .app-layout.is-desktop { min-height: 100vh; padding-left: 236px; }
 .desktop-nav { position: fixed; z-index: 30; inset: 0 auto 0 0; width: 236px; display: flex; flex-direction: column; gap: 8px; padding: 28px 16px 20px; color: #1e293b; background: #fff; border-right: 1px solid #e5e7eb; box-shadow: 4px 0 24px rgba(15, 23, 42, .06); }
 .desktop-brand { display: flex; gap: 10px; align-items: center; padding: 0 8px 28px; }
@@ -145,10 +148,17 @@ const showTabbar = computed(() => {
   backdrop-filter: blur(18px);
   border-top: 1px solid var(--tabbar-border);
   background: var(--tabbar-bg);
+  padding-bottom: env(safe-area-inset-bottom);
+  height: 50px;
 }
 
 .app-tabbar .van-tabbar-item__text {
   font-size: 11px;
   letter-spacing: 0.02em;
+}
+
+@media (max-width: 380px) {
+  .app-tabbar .van-tabbar-item__text { font-size: 10px; }
+  .app-tabbar .van-tabbar-item { min-width: 0; }
 }
 </style>

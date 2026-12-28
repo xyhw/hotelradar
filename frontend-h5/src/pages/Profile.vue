@@ -100,8 +100,8 @@
           <van-cell title="我的通知" is-link to="/robot-notice">
             <template #value><span class="menu-hint">私聊/群收告警</span></template>
           </van-cell>
-          <van-cell v-if="!desktop" title="携程账号绑定" is-link to="/ctrip-binding">
-            <template #value><span class="menu-hint">扫码绑价格采集</span></template>
+          <van-cell v-if="!desktop" title="桌面携程采集说明" is-link to="/ctrip-local">
+            <template #value><span class="menu-hint">Windows 本地采集</span></template>
           </van-cell>
           <van-cell title="积分/套餐" is-link to="/orders" />
           <van-cell title="账户安全" is-link to="/settings" />
@@ -597,5 +597,16 @@ onMounted(load)
   font-size: 11px;
   padding: 6px 8px;
   border-top: 1px solid #eef0f4;
+}
+
+@media (max-width: 380px) {
+  .page { padding: 10px 10px 18px; }
+  .card { padding: 12px; border-radius: 10px; }
+  .profile-header { gap: 8px; }
+  .profile-name { font-size: 16px; }
+  .stats-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .security-notice { align-items: flex-start; flex-direction: column; gap: 8px; }
+  .plan-grid { overflow-x: auto; }
+  .plan-grid-row { min-width: 410px; }
 }
 </style>
