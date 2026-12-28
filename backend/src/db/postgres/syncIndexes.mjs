@@ -65,9 +65,6 @@ export async function syncPgIndexes() {
   for (const name of Object.keys(TABLE)) {
     try { await import(`../../models/${name}.mjs`); } catch {}
   }
-  // 旧版本 schema 曾创建无条件唯一索引 uq_job_parent_type（failed 也会被拦住），
-  // 与 Mongoose partialFilterExpression 语义不一致；升级时移除，改由下方统一同步。
-  try { await query('DROP INDEX IF EXISTS "uq_job_parent_type"'); } catch {}
   let created = 0;
   const failed = [];
   for (const [name, model] of Object.entries(mongoose.models)) {
@@ -84,7 +81,10 @@ export async function syncPgIndexes() {
       const cols = rawKeys.map(snake);
       if (!cols.length) continue;
       const partial = opts.partialFilterExpression || null;
-      const iname = opts.name || idxName(table, cols, partial);
+      // Keep Mongo's existing index name unchanged, but converge PG migration and
+      // model sync on one canonical parent/type index rather than duplicate indexes.
+      const parentJobIndex = name === 'ScrapeJob' && rawKeys.join(',') === 'parentJobId,jobType';
+      const iname = parentJobIndex ? 'uq_job_parent_type' : (opts.name || idxName(table, cols, partial));
       const sql = `CREATE UNIQUE INDEX IF NOT EXISTS "${iname}" ON "${table}" (${cols.map((c) => `"${c}"`).join(', ')})${whereFromPartial(partial)}`;
       try {
         await query(sql);

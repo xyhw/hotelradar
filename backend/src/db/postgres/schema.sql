@@ -202,8 +202,8 @@ CREATE TABLE IF NOT EXISTS scrape_jobs (
   updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_job_claim ON scrape_jobs (status, provider_id, created_at);
--- 与 Mongo ScrapeJob 的 {parentJobId, jobType} 唯一索引对齐（含 status 条件），
--- 由 syncPgIndexes 在启动时统一创建，避免与 Mongo partialFilterExpression 语义漂移。
+-- future7d 父任务唯一约束由迁移及 PG 索引同步按 Mongo partialFilterExpression 创建；
+-- 不在基础 schema 放宽为所有 jobType 的唯一约束，以保留合法历史派生记录。
 CREATE INDEX IF NOT EXISTS idx_job_user ON scrape_jobs (user_id);
 -- active_dedupe_key 唯一索引由 migrateAddIndexes / syncPgIndexes 在补列后创建，兼容旧库。
 

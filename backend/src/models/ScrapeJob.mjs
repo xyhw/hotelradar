@@ -126,7 +126,7 @@ ScrapeJobSchema.index(
   },
 );
 
-// 数据库级去重：同一父任务最多一个活跃 future7d job（queued/running/success）
+// 数据库级去重：同一父任务最多一个 queued/running/success future7d job；failed 历史允许保留。
 ScrapeJobSchema.index(
   { parentJobId: 1, jobType: 1 },
   {
