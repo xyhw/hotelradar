@@ -1,74 +1,87 @@
 <template>
   <div class="page local-page">
-    <div v-if="loginExpired" class="login-expired-card">
-      <div class="expired-body">
-        <strong>携程提示价格需登录</strong>
-        <span>请在携程浏览器里确认登录状态，登录后回到酒店详情页点击「采集当前酒店」。</span>
-      </div>
-      <button class="expired-btn" type="button" :disabled="opening" @click="reloginCtrip">{{ opening ? '正在打开…' : '打开携程浏览器' }}</button>
-      <button class="expired-close" type="button" @click="dismissLoginExpired">×</button>
-    </div>
     <div v-if="notice" class="collect-notice">
       <span class="notice-icon">✓</span>
       <div class="notice-body"><span>{{ notice }}</span></div>
-      <button class="notice-close" type="button" @click="notice = ''">×</button>
+      <button class="notice-close" type="button" aria-label="关闭提示" @click="notice = ''">×</button>
     </div>
+    <div v-if="loginExpired" class="login-expired-card" role="status">
+      <strong>携程登录已失效</strong>
+      <span>请点击上方主按钮重新登录，登录后即可继续采集。</span>
+      <button class="expired-close" type="button" aria-label="关闭提醒" @click="dismissLoginExpired">×</button>
+    </div>
+
     <section class="local-hero">
-      <h1>本地携程采集</h1>
-      <div v-if="desktop" class="ctrip-account-card" :class="'is-' + ctripSession.tone">
-        <span class="dot"></span>
-        <strong>{{ ctripSession.title }}</strong>
+      <div class="hero-heading">
+        <div>
+          <span class="hero-kicker">本地采集中心</span>
+          <h1>本地携程采集</h1>
+        </div>
+        <span v-if="desktop" class="session-pill" :class="'is-' + ctripSession.tone">
+          <span class="dot"></span>{{ ctripSession.title }}
+        </span>
       </div>
-      <div v-if="desktop" class="local-actions">
-        <button class="browser-button" type="button" :disabled="opening" @click="openBrowser">
-          <span class="browser-icon" aria-hidden="true">↗</span>
-          <strong>{{ opening ? '正在打开…' : (ctripSession.status === 'active' ? '打开携程采集' : '登录携程') }}</strong>
-        </button>
-        <button class="browser-button secondary" type="button" :disabled="opening" @click="openOwnHotelSearch">
-          <span class="browser-icon" aria-hidden="true">＋</span>
-          <strong>搜索添加我的酒店</strong>
-        </button>
-      </div>
-      <details v-if="desktop" class="add-by-id">
-        <summary>通过携程链接或酒店 ID 添加</summary>
-        <form class="settings-form" @submit.prevent="addCtripHotel">
-          <input v-model.trim="ctripLink" aria-label="携程酒店详情链接或酒店 ID" placeholder="粘贴携程酒店详情页链接，或输入酒店 ID" />
-          <button type="submit" :disabled="addingCtrip">{{ addingCtrip ? '添加中…' : '添加并打开' }}</button>
-        </form>
-      </details>
+      <p v-if="desktop" class="hero-hint">{{ primaryActionHint }}</p>
+      <button v-if="desktop" class="browser-button" type="button" :disabled="opening" @click="openBrowser">
+        <span class="browser-icon" aria-hidden="true">↗</span>
+        <span class="button-copy">
+          <strong>{{ primaryActionLabel }}</strong>
+          <small>登录状态只保存在本机，不需要复制 Cookie</small>
+        </span>
+      </button>
+      <p v-if="desktop" class="hero-footnote">采集结果会先保存到本机，再自动上传到 HotelRadar</p>
       <div v-else class="mobile-notice">请使用 Windows 桌面软件执行携程本地采集；你仍可在手机端查看已同步的酒店数据。</div>
     </section>
 
-    <section v-if="desktop" class="sync-card">
+    <section v-if="desktop" class="sync-card" :class="{ 'has-failure': stats.failed, 'has-pending': stats.pending }">
       <div class="sync-head">
-        <strong>本地同步</strong>
+        <strong>上传状态</strong>
         <div class="sync-stats">
-          <span class="chip chip-ok">已同步 {{ stats.synced }}</span>
-          <span class="chip chip-pending">待同步 {{ stats.pending }}</span>
-          <span class="chip" :class="stats.failed ? 'chip-fail' : 'chip-ok'">{{ stats.failed ? `失败 ${stats.failed}` : '同步正常' }}</span>
+          <span class="chip chip-ok">已上传 {{ stats.synced }} 条</span>
+          <span v-if="stats.pending" class="chip chip-pending">待上传 {{ stats.pending }} 条</span>
+          <span v-if="stats.failed" class="chip chip-fail">{{ stats.failed }} 条上传失败</span>
+          <span v-else-if="!stats.pending" class="chip chip-ok">云端同步正常</span>
         </div>
-        <button class="sync-btn" type="button" :disabled="syncing" @click="doSync">{{ syncing ? '同步中…' : '立即同步' }}</button>
       </div>
-      <p class="sync-tip">{{ stats.lastSyncText }}</p>
+      <p class="sync-tip">{{ stats.failed ? '记录仍保存在本机，可在“更多操作”中重试上传。' : stats.pending ? '采集记录已保存在本机，等待上传到云端。' : '采集记录会自动上传到云端。' }}</p>
+      <p v-if="stats.lastSyncText !== '尚未同步'" class="sync-tip">{{ stats.lastSyncText }}</p>
       <p v-if="syncMsg" class="sync-msg">{{ syncMsg }}</p>
     </section>
 
-    <details class="collection-help">
-      <summary>采集说明</summary>
-      <p>主店和竞对自动采集共用系统任务队列，由桌面端执行。请保持软件运行并登录携程；使用中的携程窗口不会被抢占，关闭后继续自动采集。</p>
-      <p>手动采集：打开酒店详情页，点击「采集当前酒店」。数据先存本地，再自动同步。</p>
+    <details v-if="desktop" class="more-actions">
+      <summary>更多操作</summary>
+      <div class="more-action-list">
+        <button class="more-action" type="button" :disabled="opening" @click="openOwnHotelSearch">＋ 添加我的酒店</button>
+        <details class="add-by-id">
+          <summary>通过携程链接或酒店 ID 添加</summary>
+          <form class="settings-form" @submit.prevent="addCtripHotel">
+            <input v-model.trim="ctripLink" aria-label="携程酒店详情链接或酒店 ID" placeholder="粘贴携程酒店详情链接或酒店 ID" />
+            <button type="submit" :disabled="addingCtrip">{{ addingCtrip ? '添加中…' : '添加并打开' }}</button>
+          </form>
+        </details>
+        <button class="more-action" type="button" :disabled="syncing" @click="doSync">{{ syncing ? '正在上传…' : '立即上传到云端' }}</button>
+        <button v-if="stats.failed" class="more-action" type="button" @click="retryFailed">重试失败记录</button>
+        <button class="more-action danger-action" type="button" @click="clearSynced">清理本机已上传记录</button>
+        <details class="collection-help">
+          <summary>采集说明</summary>
+          <ol>
+            <li>打开携程并登录。</li>
+            <li>搜索并打开酒店详情页，选好入住日期并展开房型。</li>
+            <li>点击携程窗口里的“采集当前酒店”。</li>
+          </ol>
+          <p>数据会先保存在本机，再自动上传；关闭携程窗口后，任务会等待窗口重新打开。</p>
+        </details>
+      </div>
     </details>
 
     <section v-if="desktop" class="records-card">
       <div class="records-head">
-        <strong>本地采集记录</strong>
-        <div class="records-actions">
-          <button class="records-refresh" type="button" @click="loadCollections">刷新</button>
-          <button v-if="stats.failed" class="records-refresh" type="button" @click="retryFailed">重试失败</button>
-          <button class="records-refresh" type="button" @click="clearSynced">清理已同步</button>
+        <div>
+          <strong>本地采集记录</strong>
+          <p class="records-tip">最近 7 天 · 点击记录查看房型价格</p>
         </div>
+        <button class="records-refresh records-refresh-quiet" type="button" aria-label="刷新记录" @click="loadCollections">刷新</button>
       </div>
-      <p class="records-tip">最近 7 天 · 点击记录查看房型价格</p>
       <div v-if="visibleDateGroups.length > 1" class="records-days">
         <button
           v-for="g in visibleDateGroups"
@@ -81,12 +94,12 @@
       </div>
       <button v-if="hasOlderDays" type="button" class="records-more" @click="showAllDays = true">查看更早记录（{{ olderCount }} 天）</button>
       <button v-else-if="showAllDays" type="button" class="records-more" @click="showAllDays = false">收起较早记录</button>
-      <div v-if="!records.length" class="records-empty">暂无本地采集记录，去携程浏览器采集一次吧。</div>
+      <div v-if="!records.length" class="records-empty">暂无本地采集记录，打开携程后采集一次吧。</div>
       <ul v-else class="records-list">
         <li v-for="item in pagedRecords" :key="item.id" @click="showDetail(item.id)">
           <div class="rec-main">
             <span class="rec-name">{{ item.hotelName || ('酒店 ' + item.hotelId) }}</span>
-            <span class="rec-meta">{{ item.checkIn }} → {{ item.checkOut }} · {{ item.roomCount }} 房型</span>
+            <span class="rec-meta">{{ item.checkIn }} → {{ item.checkOut }} · {{ item.roomCount }} 个房型</span>
           </div>
           <div class="rec-side">
             <span class="rec-price">{{ item.minPrice != null ? ('¥' + item.minPrice + ' 起') : '—' }}</span>
@@ -183,6 +196,22 @@ const ctripSession = reactive({
   title: '携程账号检测中',
   text: '正在读取本机携程登录态…',
 })
+
+const primaryActionLabel = computed(() => {
+  if (opening.value) return '正在打开携程…'
+  if (ctripSession.status === 'active') return '打开携程，开始采集'
+  if (ctripSession.status === 'expired') return '重新登录携程'
+  if (ctripSession.status === 'bound_unverified') return '打开携程，完成验证'
+  return '登录携程'
+})
+
+const primaryActionHint = computed(() => {
+  if (ctripSession.status === 'active') return '携程账号已登录 · 打开酒店详情页后点击“采集当前酒店”'
+  if (ctripSession.status === 'expired') return '携程登录已失效 · 重新登录后即可继续采集'
+  if (ctripSession.status === 'bound_unverified') return '已检测到携程登录状态 · 打开携程完成一次验证'
+  return '尚未登录携程 · 打开携程窗口登录后即可采集价格'
+})
+
 const ctripLink = ref('')
 const addingCtrip = ref(false)
 let timer: any = null
@@ -407,46 +436,51 @@ onUnmounted(() => { if (timer) clearInterval(timer); if (unlistenTask) unlistenT
 </script>
 
 <style scoped>
-.local-page { padding-top: 24px; }
-.ctrip-account-card { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 12px 0; padding: 9px 12px; border-radius: 10px; background: #f8fafc; border: 1px solid #e2e8f0; }
-.ctrip-account-card strong { font-size: 13px; color: #0f172a; }
-.ctrip-account-card small { font-size: 12px; color: #64748b; }
-.ctrip-account-card .dot { flex: 0 0 8px; height: 8px; border-radius: 50%; background: #94a3b8; }
-.ctrip-account-card.is-ok { background: #ecfdf5; border-color: #a7f3d0; }
-.ctrip-account-card.is-ok .dot { background: #10b981; }
-.ctrip-account-card.is-warn { background: #fffbeb; border-color: #fde68a; }
-.ctrip-account-card.is-warn .dot { background: #f59e0b; }
-.ctrip-account-card.is-bad { background: #fef2f2; border-color: #fecaca; }
-.ctrip-account-card.is-bad .dot { background: #ef4444; }
-.login-expired-card { position: relative; display: flex; align-items: center; gap: 14px; margin-bottom: 16px; padding: 14px 18px; border-radius: 12px; background: #fff7ed; border: 1px solid #fdba74; }
-.login-expired-card .expired-body { flex: 1; display: flex; flex-direction: column; gap: 3px; }
-.login-expired-card .expired-body strong { color: #b45309; font-size: 15px; }
-.login-expired-card .expired-body span { color: #92400e; font-size: 13px; line-height: 1.5; }
-.expired-btn { flex: 0 0 auto; padding: 9px 16px; border: 0; border-radius: 9px; background: #ea580c; color: #fff; font-weight: 600; cursor: pointer; }
-.expired-btn:disabled { opacity: .6; cursor: default; }
+.local-page { padding-top: 16px; }
+.hero-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.hero-kicker { display: block; margin-bottom: 5px; color: #0f5ead; font-size: 12px; font-weight: 700; letter-spacing: .08em; }
+.session-pill { display: inline-flex; align-items: center; gap: 7px; max-width: 48%; padding: 8px 12px; border: 1px solid #e2e8f0; border-radius: 999px; background: #f8fafc; color: #334155; font-size: 12px; font-weight: 600; }
+.session-pill .dot { width: 8px; height: 8px; border-radius: 50%; background: #94a3b8; flex: 0 0 8px; }
+.session-pill.is-ok { color: #047857; background: #ecfdf5; border-color: #a7f3d0; }
+.session-pill.is-ok .dot { background: #10b981; }
+.session-pill.is-warn { color: #b45309; background: #fffbeb; border-color: #fde68a; }
+.session-pill.is-warn .dot { background: #f59e0b; }
+.session-pill.is-bad { color: #b91c1c; background: #fef2f2; border-color: #fecaca; }
+.session-pill.is-bad .dot { background: #ef4444; }
+.hero-hint { margin: 10px 0 14px; color: #475569; font-size: 14px; line-height: 1.6; }
+.button-copy { display: flex; flex-direction: column; gap: 3px; text-align: left; }
+.button-copy small { color: rgba(255,255,255,.82); font-size: 11px; font-weight: 400; }
+.hero-footnote { margin: 10px 0 0; color: #94a3b8; font-size: 12px; }
+.login-expired-card { position: relative; display: flex; align-items: center; gap: 10px; margin-bottom: 12px; padding: 11px 14px; border-radius: 10px; background: #fff7ed; border: 1px solid #fdba74; color: #92400e; font-size: 13px; }
+.login-expired-card strong { color: #b45309; }
+.login-expired-card span { flex: 1; }
 .expired-close { flex: 0 0 auto; border: 0; background: transparent; font-size: 20px; color: #b45309; cursor: pointer; line-height: 1; }
-.collect-notice { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; padding: 14px 18px; border-radius: 12px; background: #e7f8ee; border: 1px solid #a7f3c9; }
-.notice-icon { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; background: #16a34a; color: #fff; font-weight: 700; flex-shrink: 0; }
+.collect-notice { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; padding: 11px 14px; border-radius: 10px; background: #e7f8ee; border: 1px solid #a7f3c9; }
+.notice-icon { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; background: #16a34a; color: #fff; font-weight: 700; flex-shrink: 0; }
 .notice-body { flex: 1; display: flex; flex-direction: column; gap: 3px; }
-.notice-body strong { color: #15803d; font-size: 15px; }
 .notice-body span { color: #166534; font-size: 13px; }
 .notice-close { border: 0; background: transparent; font-size: 20px; color: #15803d; cursor: pointer; line-height: 1; }
-.local-hero { padding: 20px; border-radius: 14px; background: #fff; border: 1px solid #e2e8f0; }
+.local-hero { padding: 18px 20px; border-radius: 14px; background: #fff; border: 1px solid #e2e8f0; }
 h1 { margin: 0; color: #0f172a; font-size: 24px; }
 p { color: #64748b; line-height: 1.6; }
-.local-actions { display: flex; flex-wrap: wrap; gap: 10px; }
-.browser-button { display: inline-flex; gap: 7px; align-items: center; padding: 10px 14px; color: #fff; background: #0f5ead; border: 1px solid #0f5ead; border-radius: 8px; cursor: pointer; }
+.browser-button { display: inline-flex; gap: 12px; align-items: center; min-height: 58px; padding: 11px 16px; color: #fff; background: #0f5ead; border: 1px solid #0f5ead; border-radius: 10px; box-shadow: 0 6px 14px rgba(15, 94, 173, .16); cursor: pointer; }
 .browser-button:hover { background: #1989fa; }
-.browser-button.secondary { color: #334155; background: #fff; border-color: #cbd5e1; }
-.browser-button.secondary:hover { background: #f8fafc; }
 .browser-button:disabled { opacity: .65; cursor: default; }
-.browser-button strong { font-size: 13px; }
-.browser-icon { font-size: 17px; line-height: 1; }
-.add-by-id { margin-top: 12px; }
-.add-by-id summary, .collection-help summary { color: #64748b; font-size: 12px; cursor: pointer; }
-.collection-help { margin: 12px 0; padding: 0 4px; }
-.collection-help p { margin: 8px 0; font-size: 12px; }
+.browser-button strong { font-size: 14px; }
+.browser-icon { font-size: 20px; line-height: 1; }
+.more-actions { margin-top: 10px; padding: 0 4px; }
+.more-actions > summary, .more-action-list > .add-by-id summary, .collection-help summary { color: #64748b; font-size: 12px; cursor: pointer; }
+.more-action-list { display: grid; gap: 8px; margin-top: 8px; padding: 12px; border: 1px solid #e2e8f0; border-radius: 10px; background: #f8fafc; }
+.more-action { width: fit-content; padding: 0; border: 0; background: transparent; color: #0f5ead; font-size: 13px; cursor: pointer; }
+.more-action:disabled { opacity: .6; cursor: default; }
+.danger-action { color: #b45309; }
+.add-by-id { margin-top: 0; }
+.collection-help { margin: 0; padding: 0; }
+.collection-help p, .collection-help ol { margin: 8px 0; font-size: 12px; color: #64748b; line-height: 1.7; }
+.collection-help ol { padding-left: 20px; }
 .sync-card { margin-top: 12px; padding: 14px 18px; border: 1px solid #e2e8f0; border-radius: 12px; background: #fff; }
+.sync-card.has-failure { border-color: #fecaca; background: #fffafa; }
+.sync-card.has-pending { border-color: #fde68a; background: #fffdf5; }
 .sync-head { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .sync-head strong { color: #1e293b; font-size: 14px; }
 .sync-stats { display: flex; flex: 1; gap: 8px; flex-wrap: wrap; }
@@ -455,12 +489,11 @@ p { color: #64748b; line-height: 1.6; }
 .chip-pending { background: #fff4e5; color: #d97706; }
 .chip-fail { background: #fdeaea; color: #dc2626; }
 .sync-tip { margin: 8px 0 0; font-size: 12px; color: #64748b; }
-.sync-btn { padding: 7px 12px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; color: #334155; font-size: 12px; cursor: pointer; }
-.sync-btn:disabled { opacity: .6; cursor: not-allowed; }
 .sync-msg { margin-top: 10px; font-size: 13px; color: #0f5ead; }
 .records-card { margin-top: 18px; padding: 20px; border: 1px solid #e2e8f0; border-radius: 14px; background: #fff; }
-.records-head { display: flex; justify-content: space-between; align-items: center; }
+.records-head { display: flex; justify-content: space-between; align-items: flex-start; }
 .records-head strong { color: #1e293b; font-size: 16px; }
+.records-refresh-quiet { padding: 2px 0; border: 0; color: #64748b; background: transparent; }
 .records-actions { display: flex; gap: 8px; }
 .records-refresh { padding: 7px 14px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; color: #334155; cursor: pointer; }
 .records-tip { margin-top: 8px; font-size: 13px; color: #94a3b8; }
@@ -506,7 +539,10 @@ p { color: #64748b; line-height: 1.6; }
   .local-page { padding-top: 16px; }
   .local-hero { padding: 16px; }
   h1 { font-size: 22px; }
-  .ctrip-account-card small { flex-basis: 100%; margin-left: 16px; }
+  .hero-heading { align-items: flex-start; flex-direction: column; gap: 10px; }
+  .session-pill { max-width: 100%; }
+  .browser-button { width: 100%; justify-content: flex-start; }
+  .more-action-list { margin-top: 8px; }
   .records-head { align-items: flex-start; gap: 10px; flex-wrap: wrap; }
   .records-actions { flex-wrap: wrap; }
   .records-list li { flex-direction: column; }

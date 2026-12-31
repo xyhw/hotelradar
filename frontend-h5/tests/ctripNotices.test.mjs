@@ -14,8 +14,8 @@ test('desktop update command uses portable updater module', () => {
   assert.match(portableUpdater, /检查更新/)
 })
 
-test('价格需登录不等于会话已过期，不能同时显示采集成功', () => {
-  assert.equal(page.includes('携程登录已失效'), false)
+test('登录失效提醒不等于采集成功，且两类提示不会同时保留', () => {
+  assert.match(page, /携程登录已失效/)
   const warning = page.split('function onLoginExpired')[1].split('function onCollectNotice')[0]
   assert.equal(warning.includes('showNotice('), false)
   assert.match(warning, /notice\.value = ''/)
@@ -31,7 +31,9 @@ test('在采集页直接显示的提醒不缓存到下次访问', () => {
 
 test('携程酒店添加框使用严格的共享详情链接解析器', () => {
   assert.ok(page.includes('extractCtripHotelId(ctripLink.value)'))
-  assert.match(page, /搜索添加我的酒店/)
+  assert.match(page, /添加我的酒店/)
+  assert.match(page, /携程账号已登录/)
+  assert.match(page, /采集结果会先保存到本机，再自动上传到 HotelRadar/)
   assert.ok(hotelParser.includes('hotel-detail-'))
   assert.ok(hotelParser.includes("url.hostname.toLowerCase() !== 'hotels.ctrip.com'"))
   assert.equal(extractCtripHotelId('http://hotels.ctrip.com/hotel/132615689.html?cityid=350'), '132615689')

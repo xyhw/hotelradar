@@ -47,6 +47,21 @@ test('desktop updater uses concise inline progress instead of release-note overf
   assert.ok(!updater.includes('result.body ?'))
 })
 
+test('local Ctrip page uses one state-driven primary action and folds secondary operations', () => {
+  const page = read('../src/pages/CtripLocal.vue')
+  assert.ok(page.includes('打开携程，开始采集'))
+  assert.ok(page.includes('primaryActionLabel'))
+  assert.ok(page.includes('primaryActionHint'))
+  assert.ok(page.includes('更多操作'))
+  assert.ok(page.includes('立即上传到云端'))
+  assert.ok(page.includes('重试失败记录'))
+  assert.ok(page.includes('清理本机已上传记录'))
+  assert.ok(page.includes('采集说明'))
+  assert.ok(page.includes('通过携程链接或酒店 ID 添加'))
+  assert.ok(!page.includes('add-own-link'))
+  assert.ok(!page.includes('登录和酒店操作共用一个携程浏览器窗口'))
+})
+
 test('desktop shared navigation and popup viewport reserve the 236px sidebar', () => {
   const app = read('../src/App.vue')
   const workspace = read('../src/pages/HotelWorkspace.vue')
