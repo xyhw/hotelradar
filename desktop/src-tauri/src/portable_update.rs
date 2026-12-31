@@ -446,10 +446,19 @@ mod tests {
         assert!(verify_update(bytes, b"invalid", "9.8.7").is_err());
 
         // Exercise the same Minisign mode against a complete, updater-enabled PE release build.
+        // Read the signed version from the fixture metadata so creating a new release does not
+        // require replacing this tracked fixture (and a version-bound signature remains tested).
         let executable = include_bytes!("../../tests/portable-binary-fixture.exe");
         let executable_signature = include_bytes!("../../tests/portable-binary-fixture.exe.sig");
-        verify_update(executable, executable_signature, "0.2.0").unwrap();
-        assert!(verify_update(b"tampered PE", executable_signature, "0.2.0").is_err());
+        let encoded = std::str::from_utf8(executable_signature).unwrap();
+        let raw = STANDARD.decode(encoded.trim()).unwrap();
+        let signature_text = std::str::from_utf8(&raw).unwrap();
+        let fixture_version = signature_text
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("version:"))
+            .unwrap();
+        verify_update(executable, executable_signature, fixture_version).unwrap();
+        assert!(verify_update(b"tampered PE", executable_signature, fixture_version).is_err());
     }
 
     #[test]
